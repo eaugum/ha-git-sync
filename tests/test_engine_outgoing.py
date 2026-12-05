@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from gitutil import make_remote_commit, remote_file, remote_tip
 
+from custom_components.git_sync import engine as engine_module
 from custom_components.git_sync.const import DEFAULT_INCLUDE
 from custom_components.git_sync.engine import OutgoingResult, SyncConfig, SyncEngine
 from custom_components.git_sync.errors import LockHeld, PushRejected
@@ -317,3 +318,28 @@ def test_empty_repo_and_empty_remote_push_nothing(
 
     assert result == OutgoingResult()
     assert remote_tip(bare_remote, BRANCH) is None
+
+
+def test_file_rewritten_after_scan_commits_scanned_bytes(
+    engine: SyncEngine, config_dir: Path, bare_remote: Path, monkeypatch
+) -> None:
+    clean = b"- id: clean\n"
+    (config_dir / "automations.yaml").write_bytes(clean)
+    real_scan = engine_module.scan_file
+
+    def scan_then_rewrite(path: str, data: bytes):
+        findings = real_scan(path, data)
+        # HA saves again, with a secret, after the content was read and scanned.
+        (config_dir / path).write_text(SECRET)
+        return findings
+
+    monkeypatch.setattr(engine_module, "scan_file", scan_then_rewrite)
+
+    result = engine.outgoing_sync()
+
+    assert result.findings == ()
+    store = engine.repo.dulwich_repo.object_store
+    blob = engine.repo.tree_files(result.committed, None)["automations.yaml"][1]
+    assert store[blob].data == clean
+    assert remote_file(bare_remote, BRANCH, "automations.yaml") == clean
+    assert (config_dir / "automations.yaml").read_text() == SECRET

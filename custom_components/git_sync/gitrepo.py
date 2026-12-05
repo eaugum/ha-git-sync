@@ -328,18 +328,34 @@ class LocalRepo:
         tree = commit_tree_changes(store, base_id, tree_changes)
         return self.write_tree_commit(tree, parents, author, message)
 
+    def read_file(self, rel: str) -> tuple[os.stat_result, bytes] | None:
+        """Return (lstat, bytes) of a working-tree file, or None if it is gone."""
+        try:
+            # stat first: a write between stat and read then mismatches
+            st = os.lstat(self.root / rel)
+            return st, (self.root / rel).read_bytes()
+        except FileNotFoundError:
+            return None
+
     def commit_worktree(
         self,
         scope: Scope,
         status: WorktreeStatus,
         author: str,
         lock: IndexLock,
+        *,
+        contents: Mapping[str, tuple[os.stat_result, bytes] | None] | None = None,
     ) -> bytes | None:
         """Commit in-scope changes and drop denied tracked paths.
 
         Moves the current branch, refreshes `lock.entries` for the committed
         paths and writes the index. Returns None if there is nothing to commit.
+
+        `contents` supplies already-read (lstat, bytes) for paths, which are
+        then committed as given and never re-read from disk; None marks a path
+        that vanished. Paths absent from `contents` are read here.
         """
+        contents = contents or {}
         parent = self.head()
         tracked = self.tree_files(parent, None)
         gitlinks = self._tree_entries(parent)[1]
@@ -351,16 +367,13 @@ class LocalRepo:
         stats: dict[str, os.stat_result] = {}
         letters: dict[str, str] = {}
         for rel in filter(eligible, status.added + status.modified):
-            try:
-                # stat first: a write between stat and read then mismatches
-                stats[rel] = os.lstat(self.root / rel)
-                changes[rel] = (self.root / rel).read_bytes()
-            except FileNotFoundError:
-                stats.pop(rel, None)
+            read = contents[rel] if rel in contents else self.read_file(rel)
+            if read is None:
                 if rel in tracked:
                     changes[rel] = None
                     letters[rel] = "D"
                 continue
+            stats[rel], changes[rel] = read
             letters[rel] = "A" if rel in status.added else "M"
         for rel in (*filter(eligible, status.deleted), *status.denied_tracked):
             changes[rel] = None

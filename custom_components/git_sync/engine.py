@@ -81,14 +81,13 @@ class SyncEngine:
             snap[rel] = (st.st_mtime_ns, st.st_size)
         return snap
 
-    def _scan(self, paths: tuple[str, ...]) -> list[SecretFinding]:
+    def _scan(
+        self, contents: dict[str, tuple[os.stat_result, bytes] | None]
+    ) -> list[SecretFinding]:
         findings: list[SecretFinding] = []
-        for rel in paths:
-            try:
-                data = (self.root / rel).read_bytes()
-            except FileNotFoundError:
-                continue
-            findings.extend(scan_file(rel, data))
+        for rel, read in contents.items():
+            if read is not None:
+                findings.extend(scan_file(rel, read[1]))
         return filter_allowed(findings, self.cfg.allowlist)
 
     def outgoing_sync(self) -> OutgoingResult:
@@ -105,12 +104,18 @@ class SyncEngine:
             status = repo.status(scope)
             result = OutgoingResult(denied_tracked=status.denied_tracked)
             if status.changed or status.denied_tracked:
+                # Read once: the bytes committed are exactly the bytes scanned.
+                contents = {
+                    rel: repo.read_file(rel) for rel in status.added + status.modified
+                }
                 if cfg.secret_scan:
-                    findings = self._scan(status.added + status.modified)
+                    findings = self._scan(contents)
                     if findings:
                         result.findings = tuple(findings)
                         return result
-                result.committed = repo.commit_worktree(scope, status, cfg.author, lock)
+                result.committed = repo.commit_worktree(
+                    scope, status, cfg.author, lock, contents=contents
+                )
                 if result.committed is not None:
                     result.files = tuple(
                         sorted({*status.changed, *status.denied_tracked})
