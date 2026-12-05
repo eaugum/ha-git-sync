@@ -8,7 +8,7 @@ import re
 import secrets
 import shutil
 import stat
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -22,6 +22,8 @@ MANIFEST = "manifest.json"
 # never collide with the manifest.
 FILES_DIR = "files"
 _NAME = re.compile(r"(\d{8}-\d{6})(?:-(\d+))?")
+MODE_FILE = 0o100644
+MODE_EXECUTABLE = 0o100755
 
 
 # -- contained writes ---------------------------------------------------------
@@ -176,11 +178,13 @@ def create(
     for rel in paths:
         try:
             data = targets[rel].read_bytes()
+            executable = bool(os.lstat(targets[rel]).st_mode & stat.S_IXUSR)
         except FileNotFoundError:
             entries.append({"path": rel, "existed": False})
             continue
         _atomic_write(dest / FILES_DIR / rel, data, executable=False)
-        entries.append({"path": rel, "existed": True})
+        mode = MODE_EXECUTABLE if executable else MODE_FILE
+        entries.append({"path": rel, "existed": True, "mode": mode})
     manifest = {
         "old_sha": old_sha,
         "new_sha": new_sha,
@@ -199,30 +203,62 @@ def prune(root: Path, keep: int = BACKUPS_KEPT) -> None:
         shutil.rmtree(base / name)
 
 
-def restore(root: Path, name: str | None = None) -> list[str]:
-    """Put back the files of a backup (the latest by default).
-
-    Every path is validated before anything is written. Returns the paths
-    whose content on disk changed.
-    """
+def _resolve(root: Path, name: str | None) -> str:
+    """The name of an existing backup (the latest if `name` is None)."""
     names = list_names(root)
     if name is None:
         if not names:
             raise GitSyncError("no backups to restore")
-        name = names[0]
-    elif "/" in name or "\\" in name or name not in names:
+        return names[0]
+    if "/" in name or "\\" in name or name not in names:
         raise GitSyncError(f"unknown backup {name!r}")
-    src = _backups_root(root) / name
-    try:
-        manifest = json.loads((src / MANIFEST).read_bytes())
-        records = [(f["path"], bool(f["existed"])) for f in manifest["files"]]
-    except (OSError, ValueError, KeyError, TypeError) as err:
-        raise GitSyncError(f"backup {name!r} has an invalid manifest") from err
+    return name
 
-    plan: list[tuple[str, Path, bytes | None]] = []
-    for rel, existed in records:
-        if not isinstance(rel, str):
-            raise GitSyncError(f"backup {name!r} has an invalid path")
+
+def _records(root: Path, name: str) -> list[tuple[str, bool, int | None]]:
+    """The (path, existed, mode) entries of a listed backup's manifest.
+
+    `mode` is None for files that did not exist, and for manifests written
+    before modes were recorded.
+    """
+    try:
+        manifest = json.loads((_backups_root(root) / name / MANIFEST).read_bytes())
+        records = [
+            (f["path"], bool(f["existed"]), f.get("mode")) for f in manifest["files"]
+        ]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as err:
+        raise GitSyncError(f"backup {name!r} has an invalid manifest") from err
+    if not all(isinstance(rel, str) for rel, _, _ in records):
+        raise GitSyncError(f"backup {name!r} has an invalid path")
+    if not all(mode in (None, MODE_FILE, MODE_EXECUTABLE) for _, _, mode in records):
+        raise GitSyncError(f"backup {name!r} has an invalid file mode")
+    return records
+
+
+def manifest_files(root: Path, name: str) -> list[tuple[str, bool]]:
+    """The (path, existed before the install) entries of backup `name`."""
+    return [(rel, existed) for rel, existed, _ in _records(root, _resolve(root, name))]
+
+
+def restore(
+    root: Path,
+    name: str | None = None,
+    allowed: Callable[[str], bool] | None = None,
+) -> list[str]:
+    """Put back the files of a backup (the latest by default).
+
+    Every path is validated before anything is written; a path for which
+    `allowed` returns False is refused. Returns the paths whose content on
+    disk changed.
+    """
+    name = _resolve(root, name)
+    src = _backups_root(root) / name
+    records = _records(root, name)
+
+    plan: list[tuple[str, Path, bytes | None, int | None]] = []
+    for rel, existed, mode in records:
+        if allowed is not None and not allowed(rel):
+            raise GitSyncError(f"{rel!r} is outside the sync scope")
         target = check_path(root, rel)
         data = None
         if existed:
@@ -231,22 +267,22 @@ def restore(root: Path, name: str | None = None) -> list[str]:
             if not source.is_file() or source.is_symlink():
                 raise GitSyncError(f"backup {name!r} is missing {rel!r}")
             data = source.read_bytes()
-        plan.append((rel, target, data))
+        plan.append((rel, target, data, mode))
 
     changed: list[str] = []
-    for rel, target, data in plan:
+    for rel, target, data, mode in plan:
         try:
             current = target.read_bytes()
+            current_exec = bool(os.lstat(target).st_mode & stat.S_IXUSR)
         except FileNotFoundError:
-            current = None
-        if current == data:
+            current, current_exec = None, False
+        # Without a recorded mode (older manifests) the current mode is kept.
+        executable = current_exec if mode is None else mode == MODE_EXECUTABLE
+        if current == data and (data is None or executable == current_exec):
             continue
         if data is None:
             delete_file(root, rel)
         else:
-            executable = current is not None and bool(
-                os.lstat(target).st_mode & stat.S_IXUSR
-            )
             write_file(root, rel, data, executable)
         changed.append(rel)
     return sorted(changed)
