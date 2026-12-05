@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import os
+import stat
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -334,13 +336,28 @@ class LocalRepo:
         return self.write_tree_commit(tree, parents, author, message)
 
     def read_file(self, rel: str) -> tuple[os.stat_result, bytes] | None:
-        """Return (lstat, bytes) of a working-tree file, or None if it is gone."""
+        """Return (stat, bytes) of a working-tree regular file, else None.
+
+        None means the path is gone or is not a regular file (a symlink, FIFO,
+        socket or device), the same as status treats symlinks. The file is
+        opened without following a symlink and without blocking, and checked
+        on the open descriptor, so it cannot be swapped in between.
+        """
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         try:
-            # stat first: a write between stat and read then mismatches
-            st = os.lstat(self.root / rel)
-            return st, (self.root / rel).read_bytes()
-        except FileNotFoundError:
+            fd = os.open(self.root / rel, flags)
+        except FileNotFoundError, NotADirectoryError:
             return None
+        except OSError as err:
+            if err.errno == errno.ELOOP:  # O_NOFOLLOW on a symlink
+                return None
+            raise
+        with os.fdopen(fd, "rb") as f:
+            # stat first: a write between stat and read then mismatches
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            return st, f.read()
 
     def commit_worktree(
         self,
