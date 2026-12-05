@@ -38,7 +38,9 @@ def _cfg(url: str | Path, token: str | None = None) -> RemoteConfig:
     return RemoteConfig(url=str(url), branch="main", username=None, token=token)
 
 
-def _local_commit(repo: LocalRepo, data: bytes, parent: bytes | None) -> bytes:
+def _local_commit(
+    repo: LocalRepo, data: bytes, parent: bytes | None, when: int = 1
+) -> bytes:
     store = repo.dulwich_repo.object_store
     blob = Blob.from_string(data)
     tree = Tree()
@@ -47,7 +49,7 @@ def _local_commit(repo: LocalRepo, data: bytes, parent: bytes | None) -> bytes:
     commit.tree = tree.id
     commit.parents = [parent] if parent else []
     commit.author = commit.committer = b"T <t@example.com>"
-    commit.author_time = commit.commit_time = 1
+    commit.author_time = commit.commit_time = when
     commit.author_timezone = commit.commit_timezone = 0
     commit.message = b"local"
     for obj in (blob, tree, commit):
@@ -133,6 +135,18 @@ def test_push_fast_forward(bare_remote: Path, repo: LocalRepo) -> None:
     assert remote_file(bare_remote, "main", "f.yaml") == b"2"
     push(repo, _cfg(bare_remote), second)  # no-op
     assert remote_tip(bare_remote, "main") == second
+
+
+def test_push_fast_forward_ignores_clock_skew(
+    bare_remote: Path, repo: LocalRepo
+) -> None:
+    """A commit dated before its parent must not hide the remote tip."""
+    first = _local_commit(repo, b"1", None, when=53)
+    push(repo, _cfg(bare_remote), first)
+    skewed = _local_commit(repo, b"2", first, when=2)
+    tip = _local_commit(repo, b"3", skewed, when=34)
+    push(repo, _cfg(bare_remote), tip)
+    assert remote_tip(bare_remote, "main") == tip
 
 
 def test_push_non_fast_forward_raises(bare_remote: Path, repo: LocalRepo) -> None:

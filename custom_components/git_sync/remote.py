@@ -13,11 +13,11 @@ from urllib.parse import urlsplit
 
 from dulwich.client import HTTPUnauthorized, get_transport_and_path
 from dulwich.errors import GitProtocolError, HangupException, NotGitRepository
-from dulwich.graph import can_fast_forward
 from urllib3.exceptions import HTTPError as Urllib3Error
 
 from .const import NETWORK_TIMEOUT
 from .errors import AuthError, GitSyncError, PushRejected, RemoteUnreachable
+from .graph import is_ancestor
 
 if TYPE_CHECKING:
     from dulwich.client import GitClient
@@ -166,7 +166,7 @@ def push(repo: LocalRepo, cfg: RemoteConfig, sha: bytes) -> None:
             return {}
         if current is not None:
             try:
-                ok = can_fast_forward(dul, current, sha)
+                ok = is_ancestor(dul, current, sha)
             except KeyError:  # unknown locally: cannot be an ancestor
                 ok = False
             if not ok:
