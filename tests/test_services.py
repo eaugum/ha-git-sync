@@ -110,6 +110,7 @@ async def test_restore_backup_service_latest_and_named(
 ) -> None:
     entry = await setup_entry()
     older, _newer = make_backups(config_dir)
+    await call(hass, "sync_now")  # the current content is synced
     target = config_dir / "automations.yaml"
 
     await call(hass, "restore_backup")
@@ -123,6 +124,30 @@ async def test_restore_backup_service_latest_and_named(
     )
     assert target.read_bytes() == b"- id: older\n"
     assert remote_file(bare_remote, BRANCH, "automations.yaml") == b"- id: older\n"
+
+
+async def test_restore_backup_service_refuses_unsynced_local_edit(
+    hass, setup_entry, config_dir: Path, bare_remote: Path
+) -> None:
+    await setup_entry()
+    make_remote_commit(bare_remote, BRANCH, {"automations.yaml": b"- id: remote\n"})
+    await call(hass, "fetch")
+    await hass.services.async_call(
+        "update", "install", {"entity_id": UPDATE}, blocking=True
+    )
+    await hass.async_block_till_done(wait_background_tasks=True)
+    target = config_dir / "automations.yaml"
+    assert target.read_bytes() == b"- id: remote\n"
+    target.write_bytes(b"- id: user edit\n")
+
+    with pytest.raises(HomeAssistantError) as err:
+        await call(hass, "restore_backup")
+
+    assert err.value.translation_key == "restore_failed"
+    assert err.value.translation_placeholders == {
+        "error": "local changes not yet synced: automations.yaml"
+    }
+    assert target.read_bytes() == b"- id: user edit\n"
 
 
 async def test_restore_unknown_backup_raises_validation_error(
@@ -186,6 +211,7 @@ async def test_restore_backup_service_raises_when_sync_after_restore_fails(
 ) -> None:
     await setup_entry()
     make_backups(config_dir)
+    await call(hass, "sync_now")  # the current content is synced
     tip = remote_tip(bare_remote, BRANCH)
 
     with (

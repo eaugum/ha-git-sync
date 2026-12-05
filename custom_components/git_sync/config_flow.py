@@ -7,6 +7,7 @@ repository, and commits and pushes happen when the user confirms.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -93,6 +94,13 @@ _KIND_TEXT = {
     ),
 }
 
+_REMOTE_EMPTY_WITH_HISTORY = (
+    "The remote branch is empty and the local repository already has commits: "
+    "only the current in-scope files are pushed, as a single first commit. The "
+    "earlier local history stays local only (kept as refs/git_sync/pre-adopt) "
+    "and is never pushed, because its old commits were never scanned for secrets."
+)
+
 _TEXT = TextSelector()
 _TEXT_LIST = TextSelector(TextSelectorConfig(multiple=True))
 
@@ -168,8 +176,11 @@ def _render_plan(plan: FirstSyncPlan | None) -> dict[str, str]:
     if plan is None:
         return {"kind": "-", "will_change": "-", "denied_tracked": "-"}
     changes = [f"{c.path} ({c.change})" for c in plan.will_change]
+    kind = _KIND_TEXT[plan.kind]
+    if plan.kind is FirstSyncKind.REMOTE_EMPTY and plan.local_history:
+        kind = _REMOTE_EMPTY_WITH_HISTORY
     return {
-        "kind": _KIND_TEXT[plan.kind],
+        "kind": kind,
         "will_change": _bullets(changes, MAX_LISTED_CHANGES) or "Nothing.",
         "denied_tracked": _bullets(plan.denied_tracked, MAX_LISTED_CHANGES) or "None.",
     }
@@ -311,9 +322,12 @@ class GitSyncConfigFlow(ConfigFlow, domain=DOMAIN):
             raise _Abort("already_configured")
 
         try:
-            await self.hass.async_add_executor_job(
-                remote.ls_remote, _remote_config(data)
-            )
+            async with asyncio.timeout(const.CYCLE_TIMEOUT):
+                await self.hass.async_add_executor_job(
+                    remote.ls_remote, _remote_config(data)
+                )
+        except TimeoutError:
+            return data, {"base": "timeout"}
         except AuthError:
             return data, {"base": "invalid_auth"}
         except RemoteUnreachable:
@@ -432,9 +446,10 @@ class GitSyncConfigFlow(ConfigFlow, domain=DOMAIN):
     async def _make_plan(self) -> str | None:
         """Plan the first sync into `self._plan`; return an error key or None."""
         try:
-            self._plan = await self.hass.async_add_executor_job(
-                self._engine().plan_first_sync
-            )
+            async with asyncio.timeout(const.CYCLE_TIMEOUT):
+                self._plan = await self.hass.async_add_executor_job(
+                    self._engine().plan_first_sync
+                )
         except Exception as exc:  # noqa: BLE001
             self._plan = None
             return _error_key(exc)
@@ -471,7 +486,15 @@ class GitSyncConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         findings = ""
         if user_input is not None and self._plan is not None:
-            outcome = await self.hass.async_add_executor_job(self._apply, self._plan)
+            try:
+                async with asyncio.timeout(const.CYCLE_TIMEOUT):
+                    outcome = await self.hass.async_add_executor_job(
+                        self._apply, self._plan
+                    )
+            except TimeoutError:
+                # The first sync may still finish in the background: plan
+                # again when the form is next submitted.
+                outcome = _ApplyOutcome(error="timeout")
             if outcome.found is not None:
                 return self.async_abort(
                     reason="branch_mismatch",
@@ -545,6 +568,8 @@ class _Abort(Exception):
 
 
 def _error_key(exc: BaseException) -> str:
+    if isinstance(exc, TimeoutError):
+        return "timeout"
     if isinstance(exc, RemoteChanged):
         return "remote_changed"
     if isinstance(exc, AuthError):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,6 +17,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.git_sync import const
 from custom_components.git_sync.config_flow import unique_id
 from custom_components.git_sync.const import DEFAULT_INCLUDE, DOMAIN
+from custom_components.git_sync.engine import SyncEngine
 from custom_components.git_sync.errors import AuthError, RemoteUnreachable
 from custom_components.git_sync.gitrepo import LocalRepo
 from custom_components.git_sync.scope import Scope
@@ -241,6 +243,68 @@ async def test_existing_repo_origin_untouched(
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert (config_dir / ".git" / "config").read_bytes() == git_config
     assert remote_tip(bare_remote, BRANCH) == LocalRepo.open(config_dir).head()
+
+
+async def test_remote_empty_with_local_history_explains_fresh_root(
+    hass, config_dir: Path, bare_remote: Path
+) -> None:
+    repo = LocalRepo.init(config_dir, BRANCH)
+    scope = Scope.for_repo(config_dir, DEFAULT_INCLUDE, ())
+    with repo.lock() as lock:
+        old_head = repo.commit_worktree(scope, repo.status(scope), AUTHOR, lock)
+    repo.dulwich_repo.close()
+
+    result = await _to_confirm(hass, bare_remote)
+
+    kind = result["description_placeholders"]["kind"]
+    assert "single first commit" in kind
+    assert "earlier local history stays local only" in kind
+
+    result = await _finish(hass, result)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    local = LocalRepo.open(config_dir)
+    assert local.get_ref(b"refs/git_sync/pre-adopt") == old_head
+    assert local.dulwich_repo[remote_tip(bare_remote, BRANCH)].parents == []
+    local.dulwich_repo.close()
+
+
+async def test_remote_empty_without_history_keeps_plain_text(
+    hass, bare_remote: Path
+) -> None:
+    result = await _to_confirm(hass, bare_remote)
+
+    kind = result["description_placeholders"]["kind"]
+    assert "remote branch is empty" in kind
+    assert "single first commit" not in kind
+
+
+def _slow(*_args) -> None:
+    time.sleep(0.5)
+
+
+async def test_confirm_apply_timeout(hass, config_dir: Path, bare_remote: Path) -> None:
+    result = await _to_confirm(hass, bare_remote)
+
+    with (
+        patch.object(const, "CYCLE_TIMEOUT", 0.05),
+        patch.object(SyncEngine, "apply_first_sync", _slow),
+    ):
+        result = await _finish(hass, result)
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "confirm"
+    assert result["errors"] == {"base": "timeout"}
+    assert not hass.config_entries.async_entries(DOMAIN)
+
+
+async def test_confirm_plan_timeout(hass, bare_remote: Path) -> None:
+    with (
+        patch.object(const, "CYCLE_TIMEOUT", 0.05),
+        patch.object(SyncEngine, "plan_first_sync", _slow),
+    ):
+        result = await _to_confirm(hass, bare_remote)
+
+    assert result["errors"] == {"base": "timeout"}
 
 
 async def test_unrelated_history_confirm_shows_overwrites(

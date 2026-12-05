@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from gitutil import BRANCH, make_remote_commit
+from gitutil import BRANCH, make_remote_commit, remote_tip
 from homeassistant.components import persistent_notification
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
@@ -168,6 +168,27 @@ async def test_install_applies_files_and_fires_event(
     assert state.attributes["in_progress"] is False
     assert state.attributes["installed_version"] == tip.decode()[:7]
     assert entry.runtime_data.data.head == tip.decode()
+
+
+async def test_install_reports_its_own_push(
+    hass, setup_entry, config_dir: Path, bare_remote: Path
+) -> None:
+    entry = await setup_entry()
+    coordinator = entry.runtime_data
+    assert coordinator.data.last_push is None
+    pushed = async_capture_events(hass, "git_sync_pushed")
+    await incoming(entry, bare_remote, {"automations.yaml": REMOTE_AUTOMATIONS})
+    # A local edit not synced yet: Install's outgoing sync commits and pushes it.
+    (config_dir / "configuration.yaml").write_text("homeassistant:\n  name: New\n")
+
+    await install(hass)
+
+    assert len(pushed) == 1
+    data = pushed[0].data
+    assert data["entry_id"] == entry.entry_id
+    assert data["sha"] == remote_tip(bare_remote, BRANCH).decode()
+    assert data["files"] == ["configuration.yaml"]
+    assert coordinator.data.last_push is not None
 
 
 async def test_install_creates_notification_with_hints(
