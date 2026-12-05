@@ -94,6 +94,14 @@ class GitSyncData:
 
 
 @dataclass(frozen=True)
+class RestoreResult:
+    """What a restore changed, and why the sync after it failed (if it did)."""
+
+    changed: list[str]
+    sync_error: str | None
+
+
+@dataclass(frozen=True)
 class _RepoState:
     """What one state read found in the repository."""
 
@@ -223,6 +231,11 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         self._allowlist_store = allowlist_store(hass, entry.entry_id)
         self._run_error: str | None = None
         self.data = GitSyncData(status=Status.IN_SYNC)
+
+    @property
+    def last_error(self) -> str | None:
+        """Why the last operation failed or did not run; None if it succeeded."""
+        return self._run_error
 
     @property
     def engine(self) -> SyncEngine:
@@ -500,11 +513,12 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
             return OutgoingResult()
         return OutgoingResult(pushed=sha, files=files)
 
-    async def async_restore_backup(self, name: str | None) -> list[str]:
+    async def async_restore_backup(self, name: str | None) -> RestoreResult:
         """Restore a backup (the latest by default), then sync it.
 
         The restored files are Home Assistant changes: they are committed and
-        pushed by the outgoing sync that follows.
+        pushed by the outgoing sync that follows. A failed restore raises; a
+        failed sync after it is returned as `sync_error`.
         """
         changed: list[str] = await self._async_run(
             self._engine.restore_backup,
@@ -512,8 +526,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
             on_success=self._local_op_done,
             reraise=True,
         )
-        await self.async_sync_now()
-        return changed
+        return RestoreResult(changed, await self.async_sync_now())
 
     async def _async_run(
         self,

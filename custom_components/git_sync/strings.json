@@ -254,9 +254,6 @@
     "no_loaded_entries": {
       "message": "No Git Sync entry is loaded."
     },
-    "entry_required": {
-      "message": "There is more than one Git Sync entry: choose the config entry to restore."
-    },
     "no_backups": {
       "message": "There are no install backups to restore."
     },
@@ -271,6 +268,9 @@
     },
     "restore_failed": {
       "message": "Restore failed: {error}"
+    },
+    "restore_sync_failed": {
+      "message": "The backup files were restored, but syncing them to the remote failed: {error}"
     }
   },
   "selector": {
@@ -308,7 +308,7 @@
       "fields": {
         "config_entry_id": {
           "name": "Config entry",
-          "description": "The Git Sync entry to use. Required when there is more than one entry."
+          "description": "The Git Sync entry to use. Defaults to the loaded entry."
         },
         "backup": {
           "name": "Backup",

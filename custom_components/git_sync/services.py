@@ -90,25 +90,26 @@ async def _async_fetch(call: ServiceCall) -> None:
 
 async def _async_restore_backup(call: ServiceCall) -> None:
     """Restore a backup (the latest by default), then sync it."""
-    coordinators = _coordinators(call.hass, call)
-    if len(coordinators) > 1:
-        raise _invalid("entry_required")
-    coordinator = coordinators[0]
+    # Git Sync allows a single config entry.
+    coordinator = _coordinators(call.hass, call)[0]
     try:
         names = await call.hass.async_add_executor_job(
             backups.list_names, coordinator.engine.root
         )
-    except GitSyncError as err:
-        raise _failed("restore_failed", str(err)) from err
+    except (GitSyncError, OSError) as err:
+        raise _failed("restore_failed", str(err) or type(err).__name__) from err
     if not names:
         raise _invalid("no_backups")
     name: str = call.data.get(ATTR_BACKUP) or names[0]
     if name not in names:
         raise _invalid("unknown_backup", backup=name)
     try:
-        await coordinator.async_restore_backup(name)
+        result = await coordinator.async_restore_backup(name)
     except (GitSyncError, TimeoutError) as err:
-        raise _failed("restore_failed", str(err) or type(err).__name__) from err
+        error = coordinator.last_error or str(err) or type(err).__name__
+        raise _failed("restore_failed", error) from err
+    if result.sync_error is not None:
+        raise _failed("restore_sync_failed", result.sync_error)
 
 
 @callback

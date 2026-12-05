@@ -179,3 +179,65 @@ async def test_unknown_or_unloaded_entry_raises_validation_error(
     with pytest.raises(ServiceValidationError) as err:
         await call(hass, "sync_now")
     assert err.value.translation_key == "no_loaded_entries"
+
+
+async def test_restore_backup_service_raises_when_sync_after_restore_fails(
+    hass, setup_entry, config_dir: Path, bare_remote: Path
+) -> None:
+    await setup_entry()
+    make_backups(config_dir)
+    tip = remote_tip(bare_remote, BRANCH)
+
+    with (
+        patch.object(
+            SyncEngine, "outgoing_sync", side_effect=RemoteUnreachable("down")
+        ),
+        pytest.raises(HomeAssistantError) as err,
+    ):
+        await call(hass, "restore_backup")
+
+    assert not isinstance(err.value, ServiceValidationError)
+    assert err.value.translation_key == "restore_sync_failed"
+    assert err.value.translation_placeholders == {"error": "down"}
+    # The restore itself happened; only the push did not.
+    assert (config_dir / "automations.yaml").read_bytes() == b"- id: newer\n"
+    assert remote_tip(bare_remote, BRANCH) == tip
+
+
+async def test_restore_backup_timeout_reports_recorded_error(
+    hass, setup_entry, config_dir: Path
+) -> None:
+    entry = await setup_entry()
+    make_backups(config_dir)
+    with (
+        patch.object(SyncEngine, "restore_backup", side_effect=TimeoutError()),
+        pytest.raises(HomeAssistantError) as err,
+    ):
+        await call(hass, "restore_backup")
+    assert err.value.translation_key == "restore_failed"
+    error = err.value.translation_placeholders["error"]
+    assert error == entry.runtime_data.last_error
+    assert "timed out" in error
+
+
+async def test_restore_backup_listing_os_error_raises(hass, setup_entry) -> None:
+    await setup_entry()
+    with (
+        patch.object(backups, "list_names", side_effect=PermissionError("denied")),
+        pytest.raises(HomeAssistantError) as err,
+    ):
+        await call(hass, "restore_backup")
+    assert err.value.translation_key == "restore_failed"
+    assert err.value.translation_placeholders == {"error": "denied"}
+
+
+async def test_restore_backup_path_name_is_unknown(
+    hass, setup_entry, config_dir: Path
+) -> None:
+    await setup_entry()
+    make_backups(config_dir)
+    with pytest.raises(ServiceValidationError) as err:
+        await call(hass, "restore_backup", {"backup": "../x"})
+    assert err.value.translation_key == "unknown_backup"
+    assert err.value.translation_placeholders == {"backup": "../x"}
+    assert (config_dir / "automations.yaml").read_bytes() == b"- id: current\n"

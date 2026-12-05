@@ -9,11 +9,11 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 
 from . import backups
-from .const import CONF_TOKEN, CONF_USERNAME
+from .const import CONF_AUTHOR_EMAIL, CONF_AUTHOR_NAME, CONF_TOKEN, CONF_USERNAME
 from .coordinator import GitSyncConfigEntry, GitSyncData
 from .errors import GitSyncError
 
-TO_REDACT = {CONF_TOKEN, CONF_USERNAME}
+TO_REDACT = {CONF_TOKEN, CONF_USERNAME, CONF_AUTHOR_NAME, CONF_AUTHOR_EMAIL}
 
 
 def _data(data: GitSyncData) -> dict[str, Any]:
@@ -50,8 +50,8 @@ async def async_get_config_entry_diagnostics(
     backups_error: str | None = None
     try:
         names = await hass.async_add_executor_job(backups.list_names, engine.root)
-    except GitSyncError as err:
-        names, backups_error = [], str(err)
+    except (GitSyncError, OSError) as err:
+        names, backups_error = [], str(err) or type(err).__name__
     return {
         "entry": {
             "data": async_redact_data(entry.data, TO_REDACT),

@@ -16,7 +16,8 @@ from pytest_homeassistant_custom_component.common import async_capture_events
 
 from custom_components.git_sync import backups
 from custom_components.git_sync.const import DOMAIN, Status
-from custom_components.git_sync.errors import GitSyncError
+from custom_components.git_sync.engine import SyncEngine
+from custom_components.git_sync.errors import GitSyncError, RemoteUnreachable
 from custom_components.git_sync.repairs import RestoreRepairFlow, async_create_fix_flow
 
 ORIGINAL = b"homeassistant:\n  name: Home\n"
@@ -104,6 +105,24 @@ async def test_restore_flow_restores_and_pushes(
     ]
     assert entry.runtime_data.data.status is Status.IN_SYNC
     assert config_issue(hass, entry) is None
+
+
+async def test_restore_flow_finishes_when_sync_after_restore_fails(
+    hass, failed_install, config_dir: Path
+) -> None:
+    """The restore succeeded: the flow finishes; the sync error is the status."""
+    entry = failed_install
+    result = await start(hass, entry)
+    with patch.object(
+        SyncEngine, "outgoing_sync", side_effect=RemoteUnreachable("down")
+    ):
+        result = await configure(hass, result, {})
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert (config_dir / "configuration.yaml").read_bytes() == ORIGINAL
+    assert entry.runtime_data.data.status is Status.ERROR
+    assert entry.runtime_data.data.error == "down"
 
 
 async def test_restore_flow_falls_back_to_latest_backup(
