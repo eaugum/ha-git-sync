@@ -19,6 +19,7 @@ Git Sync runs inside Home Assistant using [dulwich](https://www.dulwich.io/) (pu
 - [Secret scan and allow list](#secret-scan-and-allow-list)
 - [Backups and restore](#backups-and-restore)
 - [Migrating from a manual git setup](#migrating-from-a-manual-git-setup)
+- [Manual git use](#manual-git-use)
 - [Entities, actions and events](#entities-actions-and-events)
 - [Example automation: reload after Install](#example-automation-reload-after-install)
 - [Limitations](#limitations)
@@ -69,7 +70,7 @@ A pattern matches the path itself or any part of the path that starts at a folde
 Git Sync is installed through HACS as a custom repository:
 
 1. In HACS, open the menu (⋮) → **Custom repositories**.
-2. Add `https://github.com/your-user/ha-git-sync` with the type **Integration**.
+2. Add `https://github.com/eaugum/ha-git-sync` with the type **Integration**.
 3. Find **Git Sync** in HACS, download it, and restart Home Assistant.
 4. Go to **Settings → Devices & services → Add integration → Git Sync**.
 
@@ -106,9 +107,11 @@ The setup flow has four steps.
 
 **On the first sync, Home Assistant is the source of truth.** The files on disk are what runs, so:
 
-- **The remote branch is empty:** the in-scope files are committed and pushed.
+- **The remote branch is empty:** the in-scope files are committed and pushed. If the local repository already has commits, they are **not** pushed: the current in-scope files are pushed as a single first commit (with no parents), and the earlier local history stays local only, under the ref `refs/git_sync/pre-adopt`. Old commits may hold files or passwords that the secret scan never saw, because the scan only reads the files that are about to be committed.
 - **The remote shares history with the local repository:** this is a normal sync. Uncommitted in-scope changes are committed as Home Assistant changes and pushed. If the remote is ahead, the remote's changes are offered through the update entity.
 - **The remote has commits, but no shared history** (a new local repository, or unrelated histories): the local branch is pointed at the remote tip, and the in-scope files on disk are committed on top and pushed. In-scope files that exist only on the remote are deleted in that commit. The remote's earlier content stays in its history. Any earlier local history is kept under the ref `refs/git_sync/pre-adopt`.
+
+`refs/git_sync/pre-adopt` is never overwritten. If it already points at another commit (from an earlier setup), the history is kept as `refs/git_sync/pre-adopt-<UTC timestamp>` instead, for example `refs/git_sync/pre-adopt-20261205101500`.
 
 Setup never changes the files in `/config`. Only the git repository's commits and refs are updated.
 
@@ -177,7 +180,7 @@ So the remote branch always holds Home Assistant's latest state, except while a 
 
 If the configuration check fails, a Repair issue offers to restore the files from the backup.
 
-**Manual git use** is supported but not managed. Git Sync re-reads `HEAD`, the branch and the index on every cycle. It holds git's `.git/index.lock` while it works, and skips the cycle if another process holds the lock. If you check out a different branch, Git Sync pauses (the status sensor shows `error`, and a Repair issue appears) until you check out the configured branch again.
+**Manual git use** is supported but not managed: see [Manual git use](#manual-git-use).
 
 **Network errors** set the status to `error` and slow fetching down (up to once an hour) until the remote answers again. After three authentication failures in a row, a Repair issue tells you the token has probably expired.
 
@@ -214,6 +217,8 @@ To restore:
 
 A restore writes the backed-up files back to `/config`. The restored files are Home Assistant changes, so they are committed and pushed straight away. Nothing is ever rolled back automatically.
 
+A restore is refused as a whole if any of the backup's files has local changes that aren't committed yet (for example an edit made during the push delay, or one blocked by a suspected secret), because the restore would overwrite them. Let Git Sync commit the edit first, then restore.
+
 ## Migrating from a manual git setup
 
 If you already keep `/config` in git by hand (for example with an SSH remote and a terminal add-on), Git Sync adopts that repository:
@@ -226,6 +231,16 @@ If you already keep `/config` in git by hand (for example with an SSH remote and
 - If you keep pushing by hand as well, that is fine: Git Sync works from whatever position the branch has on its next cycle.
 
 A typical migration: install Git Sync, enter the HTTPS URL of the same repository and a fine-grained token, check that the branch matches, review the first-sync summary, and confirm.
+
+## Manual git use
+
+You can keep using git in a terminal next to Git Sync. Git Sync re-reads `HEAD`, the branch and the index on every cycle, but it doesn't manage what you do by hand:
+
+- **Commits you make by hand are pushed without a secret scan.** The scan only reads the files Git Sync itself is about to commit. If you commit by hand, Git Sync pushes your commits on its next cycle as they are. Check them for secrets yourself.
+- **Install replaces the index.** After writing the files, Install sets git's index to the new branch tip. Anything you staged by hand (`git add`) is dropped from the index; your files on disk stay as they are.
+- **Out-of-scope remote changes aren't on disk.** Install writes only in-scope files, so a remote change to an out-of-scope file is in the branch and the index, but not in `/config`. `git status` shows such files as modified. A manual `git commit -a` then commits the old content on disk, which reverts those remote changes.
+- **The index lock.** Git Sync holds git's `.git/index.lock` only while it commits or installs (not while it talks to the remote), and skips the cycle if another process holds the lock. If the lock stays for more than 10 minutes, the status sensor shows `error` and a Repair issue appears. Git leaves the file behind when a command crashes or is interrupted: if no git command is running, delete `/config/.git/index.lock`.
+- **Branches.** If you check out a different branch, Git Sync pauses (the status sensor shows `error`, and a Repair issue appears) until you check out the configured branch again.
 
 ## Entities, actions and events
 
@@ -293,7 +308,7 @@ The same pattern works for `scripts.yaml` (`script.reload`) and `scenes.yaml` (`
 
 ## Brand assets
 
-The integration ships its own icon in `custom_components/git_sync/brand/`, which Home Assistant 2026.3 and later shows directly. Still to do: check whether the HACS `brands` validation accepts these local brand images, or submit the assets to the [home-assistant/brands](https://github.com/home-assistant/brands) repository, so that CI no longer needs to skip the `brands` check.
+The integration ships its own icon in `custom_components/git_sync/brand/`, which Home Assistant 2026.3 and later shows directly.
 
 ## License
 
