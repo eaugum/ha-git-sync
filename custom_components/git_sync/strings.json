@@ -1,3 +1,29 @@
 {
-  "title": "Git Sync"
+  "title": "Git Sync",
+  "issues": {
+    "auth_failed": {
+      "title": "Git Sync: the remote rejected the credentials",
+      "description": "The remote for {repo} rejected the credentials three times in a row. The token has probably expired or lacks permission to read and write the repository. Create a new token and reconfigure the Git Sync entry. This issue clears after the next successful fetch."
+    },
+    "push_rejected": {
+      "title": "Git Sync: push to {branch} rejected",
+      "description": "The remote for {repo} refused the push to branch `{branch}`: {error}\n\nThe branch may be protected, or its history was rewritten (force-pushed). Git Sync never force-pushes. Make the remote branch accept a fast-forward from Home Assistant's history again; this issue clears after the next successful sync."
+    },
+    "branch_mismatch": {
+      "title": "Git Sync is paused: wrong branch checked out",
+      "description": "The repository in the configuration folder is on {found}, but Git Sync is configured for `{expected}`. Git Sync never switches branches, so it is paused. Check out `{expected}` again; syncing resumes on the next cycle."
+    },
+    "denied_tracked": {
+      "title": "Git Sync: protected files were tracked in git",
+      "description": "These files match Git Sync's deny list (secrets, databases, runtime state) but were tracked in the repository:\n\n{paths}\n\nGit Sync removed them from the branch in its next commit, and the files on disk are untouched. They remain in the repository's history: if they contain secrets, rotate those secrets, and rewrite the history if they must be gone completely."
+    },
+    "conflict": {
+      "title": "Git Sync: changes on both sides",
+      "description": "Home Assistant and the remote both changed these files, and the changes cannot be merged automatically:\n\n{paths}\n\nNothing is pushed until the conflict is resolved."
+    },
+    "secret": {
+      "title": "Git Sync: suspected secrets blocked a commit",
+      "description": "The secret scan found values that look like secrets in files about to be committed:\n\n{findings}\n\nNothing was committed or pushed. Move the values to `secrets.yaml` and reference them with `!secret`."
+    }
+  }
 }

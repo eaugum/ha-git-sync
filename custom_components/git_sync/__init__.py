@@ -1,14 +1,27 @@
 """Git Sync: sync /config with a git repository in both directions."""
 
-from homeassistant.config_entries import ConfigEntry
+from __future__ import annotations
+
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
+from .coordinator import GitSyncConfigEntry, GitSyncCoordinator
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Set up Git Sync from a config entry."""
+PLATFORMS: list[Platform] = []
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: GitSyncConfigEntry) -> bool:
+    """Set up Git Sync from a config entry; never blocks on the network."""
+    coordinator = GitSyncCoordinator(hass, entry)
+    entry.runtime_data = coordinator
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    coordinator.async_start()
     return True
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Unload a config entry."""
-    return True
+async def async_unload_entry(hass: HomeAssistant, entry: GitSyncConfigEntry) -> bool:
+    """Unload a config entry and cancel its timers."""
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded:
+        await entry.runtime_data.async_shutdown()
+    return unloaded
