@@ -6,10 +6,13 @@ import os
 from pathlib import Path
 
 import pytest
+from dulwich.graph import find_merge_base
+from dulwich.object_store import commit_tree_changes, iter_tree_contents
 from dulwich.objects import Blob
 
 from custom_components.git_sync.gitrepo import LocalRepo
 from custom_components.git_sync.merge import (
+    Conflict,
     Relation,
     conflict_diff,
     merge,
@@ -38,9 +41,26 @@ def _blob(repo, sha) -> bytes:
 
 
 def _tree_files(repo, tree) -> dict[str, bytes]:
-    from custom_components.git_sync.merge import _entries
+    store = repo.dulwich_repo.object_store
+    return {
+        e.path.decode(): _blob(repo, e.sha) for e in iter_tree_contents(store, tree)
+    }
 
-    return {p.decode(): _blob(repo, s) for p, (_, s) in _entries(repo, tree).items()}
+
+def _modes(repo, tree) -> dict[str, int]:
+    store = repo.dulwich_repo.object_store
+    return {e.path.decode(): e.mode for e in iter_tree_contents(store, tree)}
+
+
+def _set_mode(repo, commit, path, mode):
+    store = repo.dulwich_repo.object_store
+    sha = repo.tree_files(commit, None)[path][1]
+    tree = commit_tree_changes(store, store[commit].tree, [(path.encode(), mode, sha)])
+    return repo.write_tree_commit(tree, [commit], AUTHOR, "mode")
+
+
+def _resolve_all(repo, result, side):
+    return resolve(repo, result, {c.path: side for c in result.conflicts})
 
 
 def _base(repo):
@@ -165,3 +185,140 @@ def test_merge_does_not_touch_worktree_or_index(repo):
     assert (root / "a.yaml").read_text() == "local edit\n"
     assert {p: p.stat().st_mtime_ns for p in mtimes} == mtimes
     assert not os.path.exists(root / "b.yaml")
+
+
+def test_dir_deleted_by_theirs_while_ours_edits_inside(repo):
+    base = _c(repo, None, {"d/a": b"1\n", "d/b": b"b\n", "k": b"k\n"})
+    ours = _c(repo, base, {"d/a": b"2\n"})
+    theirs = _c(repo, base, {"d/a": None, "d/b": None})
+    result = merge(repo, ours, theirs)
+    assert [c.path for c in result.conflicts] == ["d/a"]
+    assert "d/b" not in _tree_files(repo, result.tree)
+    keep = _tree_files(repo, _resolve_all(repo, result, "ours"))
+    assert keep == {"d/a": b"2\n", "k": b"k\n"}
+    gone = _tree_files(repo, _resolve_all(repo, result, "theirs"))
+    assert gone == {"k": b"k\n"}
+
+
+def test_dir_deleted_by_ours_while_theirs_edits_and_adds_inside(repo):
+    base = _c(repo, None, {"d/a": b"1\n", "d/b": b"b\n", "k": b"k\n"})
+    ours = _c(repo, base, {"d/a": None, "d/b": None})
+    theirs = _c(repo, base, {"d/a": b"2\n", "d/new": b"N\n"})
+    result = merge(repo, ours, theirs)
+    assert [c.path for c in result.conflicts] == ["d/a"]
+    for side, a in (("ours", None), ("theirs", b"2\n")):
+        files = _tree_files(repo, _resolve_all(repo, result, side))
+        assert files.get("d/a") == a
+        assert files["d/new"] == b"N\n"
+
+
+def test_file_replaced_by_dir_on_theirs_while_ours_edits_file(repo):
+    base = _c(repo, None, {"a": b"1\n", "k": b"k\n"})
+    ours = _c(repo, base, {"a": b"2\n"})
+    theirs = _c(repo, _c(repo, base, {"a": None}), {"a/x": b"X\n"})
+    result = merge(repo, ours, theirs)
+    assert sorted(c.path for c in result.conflicts) == ["a", "a/x"]
+    assert _tree_files(repo, result.tree) == {"a": b"2\n", "k": b"k\n"}
+    assert _tree_files(repo, _resolve_all(repo, result, "ours")) == {
+        "a": b"2\n",
+        "k": b"k\n",
+    }
+    assert _tree_files(repo, _resolve_all(repo, result, "theirs")) == {
+        "a/x": b"X\n",
+        "k": b"k\n",
+    }
+    with pytest.raises(ValueError, match="a"):
+        resolve(repo, result, {"a": "ours", "a/x": "theirs"})
+
+
+def test_file_replaced_by_dir_on_ours_while_theirs_edits_file(repo):
+    base = _c(repo, None, {"a": b"1\n", "k": b"k\n"})
+    theirs = _c(repo, base, {"a": b"2\n"})
+    ours = _c(repo, _c(repo, base, {"a": None}), {"a/x": b"X\n"})
+    result = merge(repo, ours, theirs)
+    assert sorted(c.path for c in result.conflicts) == ["a", "a/x"]
+    assert _tree_files(repo, _resolve_all(repo, result, "ours")) == {
+        "a/x": b"X\n",
+        "k": b"k\n",
+    }
+    assert _tree_files(repo, _resolve_all(repo, result, "theirs")) == {
+        "a": b"2\n",
+        "k": b"k\n",
+    }
+
+
+def test_criss_cross_with_two_bases_conflicts(repo):
+    b = _c(repo, None, {"x": b"1\n", "y": b"1\n"})
+    l1 = _c(repo, b, {"x": b"2\n"})
+    r1 = _c(repo, b, {"y": b"2\n"})
+    ml = _c(repo, l1, {"y": b"2\n"}, [l1, r1])
+    mr = _c(repo, r1, {"x": b"1\n"}, [r1, l1])
+    assert len(find_merge_base(repo.dulwich_repo, [ml, mr])) == 2
+    result = merge(repo, ml, mr)
+    assert [c.path for c in result.conflicts] == ["x"]
+    assert result.conflicts[0].base is None
+    assert _tree_files(repo, result.tree)["y"] == b"2\n"
+
+
+def test_binary_changed_on_both_sides_conflicts(repo):
+    data = b"\x00a\nb\nc\nd\ne\n\x00"
+    base = _c(repo, None, {"i.png": data})
+    ours = _c(repo, base, {"i.png": data.replace(b"a", b"A")})
+    theirs = _c(repo, base, {"i.png": data.replace(b"e", b"E")})
+    result = merge(repo, ours, theirs)
+    assert [c.path for c in result.conflicts] == ["i.png"]
+    assert _tree_files(repo, result.tree)["i.png"] == data.replace(b"a", b"A")
+
+
+def test_text_changes_on_different_lines_merge_cleanly(repo):
+    base = _c(repo, None, {"a": b"1\n2\n3\n4\n5\n6\n7\n"})
+    ours = _c(repo, base, {"a": b"X\n2\n3\n4\n5\n6\n7\n"})
+    theirs = _c(repo, base, {"a": b"1\n2\n3\n4\n5\n6\nY\n"})
+    result = merge(repo, ours, theirs)
+    assert result.conflicts == ()
+    assert _tree_files(repo, result.tree)["a"] == b"X\n2\n3\n4\n5\n6\nY\n"
+
+
+def test_mode_change_on_one_side_is_clean(repo):
+    base = _c(repo, None, {"s": b"1\n", "k": b"k\n"})
+    ours = _set_mode(repo, base, "s", 0o100755)
+    theirs = _c(repo, base, {"s": b"2\n"})
+    result = merge(repo, ours, theirs)
+    assert result.conflicts == ()
+    assert _tree_files(repo, result.tree)["s"] == b"2\n"
+    assert _modes(repo, result.tree)["s"] == 0o100755
+    # unchanged on theirs
+    result = merge(repo, ours, _c(repo, base, {"k": b"K\n"}))
+    assert result.conflicts == ()
+    assert _modes(repo, result.tree)["s"] == 0o100755
+
+
+def test_mode_change_on_both_sides_conflicts_with_diff(repo):
+    base = _c(repo, None, {"s": b"1\n"})
+    ours = _set_mode(repo, base, "s", 0o100755)
+    theirs = _c(repo, base, {"s": b"2\n"})
+    theirs = _set_mode(repo, theirs, "s", 0o100664)
+    (c,) = merge(repo, ours, theirs).conflicts
+    assert "mode 100755 \u2192 100664" in conflict_diff(repo, c)
+
+
+def test_mode_only_conflict_diff(repo):
+    base = _c(repo, None, {"s": b"1\n"})
+    ours = _set_mode(repo, base, "s", 0o100755)
+    theirs = _set_mode(repo, base, "s", 0o100644)
+    # theirs equals base: clean. Force a conflict through a delete/mode change.
+    theirs_del = _c(repo, base, {"s": None})
+    (c,) = merge(repo, ours, theirs_del).conflicts
+    assert c.theirs is None
+    only = Conflict("s", c.base, c.ours, c.ours, 0o100755, 0o100644)
+    assert conflict_diff(repo, only) == "mode 100755 \u2192 100644"
+    assert theirs != ours
+
+
+def test_add_add_without_base(repo):
+    ours = _c(repo, None, {"same": b"s\n", "diff": b"o\n"})
+    theirs = _c(repo, None, {"same": b"s\n", "diff": b"t\n"})
+    result = merge(repo, ours, theirs)
+    assert [c.path for c in result.conflicts] == ["diff"]
+    assert result.conflicts[0].base is None
+    assert _tree_files(repo, result.tree)["same"] == b"s\n"
