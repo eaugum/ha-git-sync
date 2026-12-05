@@ -137,7 +137,7 @@
         "step": {
           "init": {
             "title": "Resolve the conflict",
-            "description": "Home Assistant and the remote both changed these files:\n\n{paths}\n\n- Home Assistant: {ha_commit}\n- Remote: {remote_commit}\n\nNext, choose for each file which version to keep. Files changed on only one side merge automatically. When you have chosen for every file, the merge is committed and pushed to the remote.\n\nNothing in /config changes now: files where you choose \"Use remote version\" reach /config only on the next Install, like any other incoming change."
+            "description": "Home Assistant and the remote both changed these files, and the changes cannot be merged automatically:\n\n{paths}\n\nNothing is pushed until the conflict is resolved.\n\n- Home Assistant: {ha_commit}\n- Remote: {remote_commit}\n\nNext, choose for each file which version to keep. Files changed on only one side merge automatically. When you have chosen for every file, the merge is committed and pushed to the remote.\n\nNothing in /config changes now: files where you choose \"Use remote version\" reach /config only on the next Install, like any other incoming change."
           },
           "file": {
             "title": "File {index} of {total}: {path}",
@@ -159,12 +159,11 @@
     },
     "secret": {
       "title": "Git Sync: suspected secrets blocked a commit",
-      "description": "The secret scan found values that look like secrets in files about to be committed:\n\n{findings}\n\nNothing was committed or pushed. Move the values to `secrets.yaml` and reference them with `!secret`, or allow findings that are not secrets.",
       "fix_flow": {
         "step": {
           "init": {
             "title": "Suspected secrets blocked a commit",
-            "description": "The secret scan found these values in files about to be committed:\n\n{findings}\n\nNothing was committed or pushed.",
+            "description": "The secret scan found values that look like secrets in files about to be committed:\n\n{findings}\n\nNothing was committed or pushed. Move the values to `secrets.yaml` and reference them with `!secret`, or allow findings that are not secrets.",
             "menu_options": {
               "fixed": "I moved the value to secrets.yaml, check again",
               "allow": "These are not secrets: allow them"
@@ -176,7 +175,7 @@
           },
           "allow": {
             "title": "Allow findings",
-            "description": "Choose the findings that are not secrets. They are committed and pushed as they are, and the same line in the same file is not reported again. If the line changes, it is scanned again.",
+            "description": "Choose the findings that are not secrets. They will be committed and pushed as they are on the next sync, and the same line in the same file is not reported again. If the line changes, it is scanned again.",
             "data": {
               "findings": "Findings to allow"
             }
@@ -184,7 +183,8 @@
         },
         "error": {
           "still_found": "The scan still finds suspected secrets, so nothing was committed. Fix the files listed above and submit again.",
-          "none_selected": "Choose at least one finding to allow."
+          "none_selected": "Choose at least one finding to allow.",
+          "sync_failed": "The sync did not complete, so it is not known yet whether anything is still blocking: {error}\n\nSubmit to try again."
         },
         "abort": {
           "no_findings": "There are no suspected secrets blocking a commit any more.",
@@ -194,12 +194,11 @@
     },
     "config_check_failed": {
       "title": "Git Sync: configuration check failed after install",
-      "description": "The configuration check found errors after Git Sync installed the remote changes:\n\n{errors}\n\nNothing was reloaded or restarted. Fix the files, or restore the previous version from an install backup if one is available.",
       "fix_flow": {
         "step": {
           "init": {
             "title": "Restore the previous version",
-            "description": "Backup {backup} holds these files as they were before an install:\n\n{files}\n\nRestoring writes them back to the configuration folder (files that did not exist are deleted). The restored files are Home Assistant changes: they are committed and pushed to the remote. Nothing is reloaded or restarted."
+            "description": "The configuration check found errors after Git Sync installed the remote changes:\n\n{errors}\n\nNothing was reloaded or restarted. Backup {backup} holds these files as they were before the install:\n\n{files}\n\nSubmit to write them back to the configuration folder (files that did not exist are deleted). The restored files are Home Assistant changes: they will be committed and pushed on the next sync.\n\nAlternatively, close this, fix the files yourself, and run the configuration check again."
           }
         },
         "error": {

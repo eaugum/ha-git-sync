@@ -16,7 +16,7 @@ from gitutil import (
 
 from custom_components.git_sync import engine as engine_module
 from custom_components.git_sync.engine import OutgoingResult, SyncEngine
-from custom_components.git_sync.errors import LockHeld, PushRejected
+from custom_components.git_sync.errors import GitSyncError, LockHeld, PushRejected
 from custom_components.git_sync.gitrepo import LocalRepo
 from custom_components.git_sync.secret_scan import scan_file
 
@@ -325,3 +325,17 @@ def test_pushes_record_remote_tracking_ref(
     result = engine.outgoing_sync()
     assert result.pushed == remote_tip(bare_remote, BRANCH)
     assert engine.repo.get_ref(ref) == result.pushed
+
+
+def test_last_scan_is_kept_when_the_remote_fails(
+    engine: SyncEngine, config_dir: Path, bare_remote: Path
+) -> None:
+    (config_dir / "automations.yaml").write_text(SECRET)
+    engine.outgoing_sync()
+    assert [f.path for f in engine.last_scan] == ["automations.yaml"]
+
+    (config_dir / "automations.yaml").write_text("[]\n# fixed\n")
+    bare_remote.rename(bare_remote.with_name("moved.git"))
+    with pytest.raises(GitSyncError):
+        engine.outgoing_sync()
+    assert engine.last_scan == ()

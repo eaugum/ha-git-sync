@@ -84,6 +84,9 @@ async def test_restore_flow_restores_and_pushes(
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "init"
     assert result["description_placeholders"]["backup"] == backup
+    assert result["description_placeholders"]["errors"] == (
+        "- Invalid config for 'broken'"
+    )
     assert result["description_placeholders"]["files"] == (
         "- `configuration.yaml`\n- `packages/new.yaml` (did not exist; will be deleted)"
     )
@@ -154,3 +157,12 @@ async def test_restore_flow_shows_restore_failed(
     assert result["description_placeholders"]["error"] == "disk full"
     assert (config_dir / "configuration.yaml").read_bytes() == BROKEN
     assert config_issue(hass, entry) is not None
+
+
+async def test_restore_flow_aborts_when_not_loaded(hass, failed_install) -> None:
+    assert await hass.config_entries.async_unload(failed_install.entry_id)
+
+    result = await start(hass, failed_install)
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "not_loaded"

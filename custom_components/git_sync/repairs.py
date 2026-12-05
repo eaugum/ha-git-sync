@@ -244,22 +244,47 @@ class SecretRepairFlow(RepairsFlow):
     async def async_step_fixed(
         self, user_input: dict[str, str] | None = None
     ) -> RepairsFlowResult:
-        """On submit, sync again; finish once no findings remain."""
+        """On submit, sync again; finish once the sync ran without findings."""
         coordinator = self._coordinator()
         if coordinator is None:
             return self.async_abort(reason="not_loaded")
-        error = None
-        if user_input is not None:
-            await coordinator.async_sync_now()
-            if not coordinator.data.findings:
-                return self.async_create_entry(data={})
-            error = "still_found"
+        if user_input is None:
+            return self._fixed_form(coordinator)
+        return await self._async_after_sync(
+            coordinator, await coordinator.async_sync_now(), "still_found"
+        )
+
+    async def _async_after_sync(
+        self, coordinator: GitSyncCoordinator, sync_error: str | None, found: str
+    ) -> RepairsFlowResult:
+        """Continue after a sync: finish, or show why the flow cannot yet.
+
+        If findings remain after a sync that ran, `found` says what to do:
+        "still_found" shows the error on the `fixed` form, "menu" returns
+        to the menu. Finishing deletes the issue (the repairs manager does
+        so), so the flow finishes only when nothing is blocking.
+        """
+        if sync_error is not None:
+            return self._fixed_form(coordinator, "sync_failed", sync_error)
+        if not coordinator.data.findings:
+            return self.async_create_entry(data={})
+        if found == "menu":
+            return await self.async_step_init()
+        return self._fixed_form(coordinator, found)
+
+    def _fixed_form(
+        self,
+        coordinator: GitSyncCoordinator,
+        error: str | None = None,
+        detail: str = "",
+    ) -> RepairsFlowResult:
         return self.async_show_form(
             step_id="fixed",
             data_schema=vol.Schema({}),
             errors={"base": error} if error else None,
             description_placeholders={
-                FINDINGS: findings_text(coordinator.data.findings)
+                FINDINGS: findings_text(coordinator.data.findings),
+                "error": detail,
             },
         )
 
@@ -269,7 +294,8 @@ class SecretRepairFlow(RepairsFlow):
         """Choose the findings to allow; allowing them syncs again.
 
         The flow finishes once nothing is blocking any more; otherwise it
-        returns to the menu with the remaining findings.
+        returns to the menu with the remaining findings, or to the `fixed`
+        form if the sync failed or did not run.
         """
         coordinator = self._coordinator()
         if coordinator is None:
@@ -278,12 +304,9 @@ class SecretRepairFlow(RepairsFlow):
         if user_input is not None and self._shown:
             chosen = [self._shown[int(i)] for i in user_input.get(FINDINGS, [])]
             if chosen:
-                await coordinator.async_allow(chosen)
-                if coordinator.data.findings:
-                    # Finishing would delete the issue (the repairs manager
-                    # does so): show what is still blocking instead.
-                    return await self.async_step_init()
-                return self.async_create_entry(data={})
+                return await self._async_after_sync(
+                    coordinator, await coordinator.async_allow(chosen), "menu"
+                )
             error = "none_selected"
         self._shown = coordinator.data.findings
         if not self._shown:
@@ -332,6 +355,7 @@ class RestoreRepairFlow(RepairsFlow):
         self._preferred = backup
         self._name: str | None = None
         self._files = ""
+        self._errors = ""
 
     def _coordinator(self) -> GitSyncCoordinator | None:
         return _loaded_coordinator(self.hass, self._entry_id)
@@ -361,6 +385,9 @@ class RestoreRepairFlow(RepairsFlow):
         if loaded is None:
             return self.async_abort(reason="no_backup")
         self._name, self._files = loaded
+        issue = ir.async_get(self.hass).async_get_issue(DOMAIN, self.issue_id)
+        if issue is not None and issue.translation_placeholders:
+            self._errors = issue.translation_placeholders.get("errors", "")
         return self._form()
 
     def _form(self, error: str | None = None, detail: str = "") -> RepairsFlowResult:
@@ -372,6 +399,7 @@ class RestoreRepairFlow(RepairsFlow):
             description_placeholders={
                 "backup": self._name,
                 "files": self._files,
+                "errors": self._errors,
                 "error": detail,
             },
         )

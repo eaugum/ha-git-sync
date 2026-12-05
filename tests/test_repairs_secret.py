@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from gitutil import BRANCH, remote_file, remote_tip
@@ -21,6 +23,14 @@ from custom_components.git_sync.secret_scan import SecretFinding
 
 SECRET = b"api_key: abcdef123456\n"
 SECRET_2 = b"token: zyxwvu987654\n"
+FIXED = b"api_key: !secret api_key\ntoken: !secret token\n"
+
+
+def unreachable(bare_remote: Path) -> Path:
+    """Move the remote away; return where it went."""
+    moved = bare_remote.with_name("moved.git")
+    bare_remote.rename(moved)
+    return moved
 
 
 @pytest.fixture
@@ -179,3 +189,146 @@ async def test_secret_allow_some_keeps_the_rest_blocked(
     assert [(f.line, f.masked) for f in data.findings] == [(2, "zy…(12)")]
     assert remote_tip(bare_remote, BRANCH) == before
     assert secret_issue(hass, entry) is not None
+
+
+async def test_secret_fixed_but_remote_unreachable(
+    hass, blocked, config_dir: Path, bare_remote: Path
+) -> None:
+    entry = blocked
+    result = await start(hass, entry)
+    result = await configure(hass, result, {"next_step_id": "fixed"})
+    (config_dir / "automations.yaml").write_bytes(FIXED)
+    moved = unreachable(bare_remote)
+
+    result = await configure(hass, result, {})
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "fixed"
+    assert result["errors"] == {"base": "sync_failed"}
+    assert result["description_placeholders"]["error"]
+    # The scan passed, so nothing is reported as still found.
+    assert result["description_placeholders"]["findings"] == ""
+    assert entry.runtime_data.data.findings == ()
+    assert entry.runtime_data.data.status is Status.ERROR
+
+    moved.rename(bare_remote)
+    result = await configure(hass, result, {})
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert remote_file(bare_remote, BRANCH, "automations.yaml") == FIXED
+    assert secret_issue(hass, entry) is None
+
+
+async def test_secret_fixed_but_sync_skipped_by_lock(
+    hass, blocked, config_dir: Path, bare_remote: Path
+) -> None:
+    entry = blocked
+    result = await start(hass, entry)
+    result = await configure(hass, result, {"next_step_id": "fixed"})
+    (config_dir / "automations.yaml").write_bytes(FIXED)
+    lock = config_dir / ".git" / "index.lock"
+    lock.write_bytes(b"")
+
+    result = await configure(hass, result, {})
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "sync_failed"}
+    assert result["description_placeholders"]["error"] == (
+        "another git process holds the repository lock"
+    )
+
+    lock.unlink()
+    result = await configure(hass, result, {})
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert remote_file(bare_remote, BRANCH, "automations.yaml") == FIXED
+
+
+async def test_secret_allow_but_remote_unreachable(
+    hass, blocked, bare_remote: Path
+) -> None:
+    entry = blocked
+    result = await start(hass, entry)
+    result = await configure(hass, result, {"next_step_id": "allow"})
+    unreachable(bare_remote)
+
+    result = await configure(hass, result, {"findings": ["0", "1"]})
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "fixed"
+    assert result["errors"] == {"base": "sync_failed"}
+    assert result["description_placeholders"]["findings"] == ""
+    assert entry.runtime_data.data.findings == ()
+
+
+async def test_concurrent_allows_keep_both(hass, blocked, hass_storage) -> None:
+    entry = blocked
+    first, second = entry.runtime_data.data.findings
+    store = entry.runtime_data._allowlist_store
+    save = store.async_save
+
+    async def slow_save(data):
+        await asyncio.sleep(0)  # let the other allow run meanwhile
+        await save(data)
+
+    with patch.object(store, "async_save", slow_save):
+        await asyncio.gather(
+            entry.runtime_data.async_allow([first]),
+            entry.runtime_data.async_allow([second]),
+        )
+
+    stored = hass_storage[f"git_sync.allowlist.{entry.entry_id}"]["data"]
+    assert stored == {
+        "entries": sorted(
+            [[f.path, f.line_hash] for f in (first, second)],
+        )
+    }
+
+
+async def test_remove_entry_deletes_the_allow_list(hass, blocked, hass_storage) -> None:
+    entry = blocked
+    await entry.runtime_data.async_allow(entry.runtime_data.data.findings)
+    key = f"git_sync.allowlist.{entry.entry_id}"
+    assert key in hass_storage
+
+    assert await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert key not in hass_storage
+
+
+async def test_secret_flow_aborts_when_not_loaded(hass, blocked) -> None:
+    assert await hass.config_entries.async_unload(blocked.entry_id)
+
+    result = await start(hass, blocked)
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "not_loaded"
+
+
+async def test_secret_flow_aborts_without_findings(
+    hass, blocked, config_dir: Path
+) -> None:
+    entry = blocked
+    issue = secret_issue(hass, entry)
+    (config_dir / "automations.yaml").write_bytes(FIXED)
+    await entry.runtime_data.async_sync_now()
+    # A stale issue left behind: the flow clears it.
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        f"secret_{entry.entry_id}",
+        is_fixable=True,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key="secret",
+        translation_placeholders=issue.translation_placeholders,
+        data={"entry_id": entry.entry_id},
+    )
+
+    result = await start(hass, entry)
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "no_findings"
+    assert secret_issue(hass, entry) is None

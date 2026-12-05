@@ -72,6 +72,7 @@ from .update import reload_hints
 
 _LOGGER = logging.getLogger(__name__)
 _STILL_RUNNING = "the previous operation is still running"
+_LOCKED = "another git process holds the repository lock"
 ALLOWLIST_STORE_VERSION = 1
 
 type GitSyncConfigEntry = ConfigEntry[GitSyncCoordinator]
@@ -148,6 +149,13 @@ def install_message(
     return "\n\n".join(parts)
 
 
+def allowlist_store(
+    hass: HomeAssistant, entry_id: str
+) -> Store[dict[str, list[list[str]]]]:
+    """The store holding an entry's secret allow list."""
+    return Store(hass, ALLOWLIST_STORE_VERSION, f"git_sync.allowlist.{entry_id}")
+
+
 def build_config(entry: ConfigEntry) -> SyncConfig:
     """Build the engine configuration from a config entry."""
     data, options = entry.data, entry.options
@@ -212,9 +220,8 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         self._push_error: str | None = None
         self._auth_failures = 0
         self._orphan: asyncio.Future[Any] | None = None
-        self._allowlist_store: Store[dict[str, list[list[str]]]] = Store(
-            hass, ALLOWLIST_STORE_VERSION, f"git_sync.allowlist.{entry.entry_id}"
-        )
+        self._allowlist_store = allowlist_store(hass, entry.entry_id)
+        self._run_error: str | None = None
         self.data = GitSyncData(status=Status.IN_SYNC)
 
     @property
@@ -234,20 +241,25 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
             if isinstance(e, list) and len(e) == 2
         )
 
-    async def async_allow(self, findings: Iterable[SecretFinding]) -> None:
-        """Allow these findings from now on, then run the outgoing sync again."""
-        allowlist = self._engine.cfg.allowlist | {
-            (f.path, f.line_hash) for f in findings
-        }
-        await self._allowlist_store.async_save(
-            {"entries": [list(pair) for pair in sorted(allowlist)]}
+    async def async_allow(self, findings: Iterable[SecretFinding]) -> str | None:
+        """Allow these findings from now on, then run the outgoing sync again.
+
+        Returns what `async_sync_now` returns.
+        """
+        # Updated in memory before awaiting the save, so concurrent calls
+        # each build on the other's additions.
+        self._set_allowlist(
+            self._engine.cfg.allowlist | {(f.path, f.line_hash) for f in findings}
         )
-        self._set_allowlist(allowlist)
-        await self.async_sync_now()
+        await self._allowlist_store.async_save(
+            {"entries": [list(pair) for pair in sorted(self._engine.cfg.allowlist)]}
+        )
+        return await self.async_sync_now()
 
     def _set_allowlist(self, allowlist: Iterable[tuple[str, str]]) -> None:
-        # SyncConfig is frozen: the engine gets a new one. An engine call
-        # running now reads either the old or the new configuration.
+        # SyncConfig is frozen: the engine gets a new one. An outgoing sync
+        # takes one snapshot of the configuration when it starts, so a sync
+        # running now uses the old allow list and the next one the new.
         self._engine.cfg = replace(self._engine.cfg, allowlist=frozenset(allowlist))
 
     # -- lifecycle ------------------------------------------------------------
@@ -369,11 +381,19 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
 
     # -- operations -----------------------------------------------------------
 
-    async def async_sync_now(self) -> None:
-        """Outgoing sync (commit, fetch, push or merge), then refresh."""
+    async def async_sync_now(self) -> str | None:
+        """Outgoing sync (commit, fetch, push or merge), then refresh.
+
+        Returns None if the sync ran to the end (findings or conflicts
+        included), else why it failed or did not run.
+        """
         await self._async_run(
-            self._engine.outgoing_sync, on_success=self._outgoing_done, pushing=True
+            self._engine.outgoing_sync,
+            on_success=self._outgoing_done,
+            on_failure=self._outgoing_failed,
+            pushing=True,
         )
+        return self._run_error
 
     async def async_fetch(self) -> None:
         """Fetch only, then refresh."""
@@ -496,14 +516,17 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         func: Callable[..., Any],
         *args: Any,
         on_success: Callable[[Any], None],
+        on_failure: Callable[[], None] | None = None,
         late: Callable[[Any], None] | None = None,
         pushing: bool = False,
         reraise: bool = False,
     ) -> Any:
         """Run one engine call under the lock and timeout, then refresh.
 
+        `on_failure` runs after the call raised (not when it was skipped).
         `late` handles the result of a call that finishes after timing out
-        (default: `on_success`).
+        (default: `on_success`). `_run_error` is set to None on success, or
+        to why the call failed or was skipped.
 
         While a timed-out call is still running in the executor, nothing else
         touches the engine: the call is skipped (an outgoing sync is retried on
@@ -512,6 +535,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         async with self._lock:
             if self._orphan is not None:
                 _LOGGER.debug("A timed-out operation is still running; skipping")
+                self._run_error = _STILL_RUNNING
                 if pushing:
                     self._retry_sync = True
                 if reraise:
@@ -527,6 +551,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
                 )
             except LockHeld:
                 _LOGGER.debug("Repository is locked; skipping this cycle")
+                self._run_error = _LOCKED
                 if pushing:
                     self._retry_sync = True
                     self.data = before
@@ -535,11 +560,14 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
                     raise
                 return None
             except Exception as err:
-                self._record_error(err)
+                self._run_error = self._record_error(err)
+                if on_failure is not None:
+                    on_failure()
                 self.async_set_updated_data(await self._async_compute_data())
                 if reraise:
                     raise
                 return None
+            self._run_error = None
             on_success(result)
             self.async_set_updated_data(await self._async_compute_data())
             return result
@@ -584,8 +612,8 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
 
     # -- bookkeeping ----------------------------------------------------------
 
-    def _record_error(self, err: BaseException) -> None:
-        """Remember a failed engine call."""
+    def _record_error(self, err: BaseException) -> str:
+        """Remember a failed engine call; return its message."""
         if isinstance(err, GitSyncError):
             message = str(err) or type(err).__name__
         elif isinstance(err, TimeoutError):
@@ -611,6 +639,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
             )
         else:
             self._op_error = message
+        return message
 
     @callback
     def _local_op_done(self, _result: Any) -> None:
@@ -645,6 +674,12 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         self._push_error = None
         self._delete_issue("push_rejected")
         self._record_push(result)
+
+    @callback
+    def _outgoing_failed(self) -> None:
+        """A failed sync may still have scanned: keep the findings current."""
+        if self._engine.last_scan is not None:
+            self._findings = self._engine.last_scan
 
     @callback
     def _resolve_done(self, result: OutgoingResult) -> None:

@@ -125,8 +125,8 @@ def test_install_backs_up_changed_files(
     assert manifest["old_sha"] == old.decode()
     assert manifest["new_sha"] == tip.decode()
     assert manifest["files"] == [
-        {"path": "automations.yaml", "existed": True},
-        {"path": "configuration.yaml", "existed": True},
+        {"path": "automations.yaml", "existed": True, "mode": 0o100644},
+        {"path": "configuration.yaml", "existed": True, "mode": 0o100644},
         {"path": "packages/new.yaml", "existed": False},
     ]
 

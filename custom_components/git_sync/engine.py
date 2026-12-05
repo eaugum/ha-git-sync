@@ -235,6 +235,8 @@ class SyncEngine:
         self.root = Path(root)
         self.cfg = cfg
         self._local: LocalRepo | None = None
+        # The findings of the last outgoing sync's scan (see outgoing_sync).
+        self.last_scan: tuple[SecretFinding, ...] | None = None
 
     @property
     def repo(self) -> LocalRepo:
@@ -294,23 +296,30 @@ class SyncEngine:
             snap[rel] = (st.st_mtime_ns, st.st_size)
         return snap
 
+    @staticmethod
     def _scan(
-        self, contents: dict[str, tuple[os.stat_result, bytes] | None]
+        contents: dict[str, tuple[os.stat_result, bytes] | None],
+        allowlist: frozenset[tuple[str, str]],
     ) -> list[SecretFinding]:
         findings: list[SecretFinding] = []
         for rel, read in contents.items():
             if read is not None:
                 findings.extend(scan_file(rel, read[1]))
-        return filter_allowed(findings, self.cfg.allowlist)
+        return filter_allowed(findings, allowlist)
 
     def outgoing_sync(self) -> OutgoingResult:
         """Commit in-scope changes and bring the remote up to date with HA.
 
         Never touches the working tree. A diverged remote is merged in the
         object store and the merge commit is pushed; local HEAD stays put.
+
+        `last_scan` is set to the scan's findings as soon as the scan is
+        done, so it is current even if fetching or pushing fails afterwards;
+        it is None if the sync stopped before scanning.
         """
         cfg = self.cfg
         repo = self._repo
+        self.last_scan = None
         with repo.lock() as lock:
             repo.ensure_branch(cfg.remote.branch)
             scope = self._scope()
@@ -322,9 +331,9 @@ class SyncEngine:
                     rel: repo.read_file(rel) for rel in status.added + status.modified
                 }
                 if cfg.secret_scan:
-                    findings = self._scan(contents)
-                    if findings:
-                        result.findings = tuple(findings)
+                    result.findings = tuple(self._scan(contents, cfg.allowlist))
+                    self.last_scan = result.findings
+                    if result.findings:
                         return result
                 result.committed = repo.commit_worktree(
                     scope, status, cfg.author, lock, contents=contents
@@ -334,6 +343,7 @@ class SyncEngine:
                         sorted({*status.changed, *status.denied_tracked})
                     )
 
+            self.last_scan = ()
             local = repo.head()
             result.remote_tip = tip = remote.fetch(repo, cfg.remote)
             match relation(repo, local, tip):

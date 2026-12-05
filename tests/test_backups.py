@@ -42,8 +42,8 @@ def test_create_and_restore_roundtrip(tmp_path: Path) -> None:
         "new_sha": NEW,
         "created": NOW.isoformat(),
         "files": [
-            {"path": "automations.yaml", "existed": True},
-            {"path": "packages/lights.yaml", "existed": True},
+            {"path": "automations.yaml", "existed": True, "mode": 0o100644},
+            {"path": "packages/lights.yaml", "existed": True, "mode": 0o100644},
             {"path": "packages/new.yaml", "existed": False},
         ],
     }
@@ -132,3 +132,58 @@ def test_restore_without_backups_raises(tmp_path: Path) -> None:
     root.mkdir()
     with pytest.raises(GitSyncError):
         backups.restore(root)
+
+
+def test_restore_brings_back_the_file_mode(tmp_path: Path) -> None:
+    root = tmp_path / "config"
+    root.mkdir()
+    script = root / "run.sh"
+    script.write_bytes(b"#!/bin/sh\n")
+    script.chmod(0o755)
+    (root / "plain.yaml").write_bytes(b"a: 1\n")
+    name = backups.create(root, ["run.sh", "plain.yaml"], OLD, NEW, NOW)
+    manifest = json.loads((_backup_dir(root, name) / "manifest.json").read_text())
+    assert [f["mode"] for f in manifest["files"]] == [0o100644, 0o100755]
+
+    # Same content, mode flipped both ways: restoring puts the modes back.
+    script.chmod(0o644)
+    (root / "plain.yaml").chmod(0o755)
+
+    assert backups.restore(root, name) == ["plain.yaml", "run.sh"]
+    assert script.stat().st_mode & 0o111
+    assert not (root / "plain.yaml").stat().st_mode & 0o111
+
+
+def test_restore_without_recorded_mode_keeps_the_current_mode(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "config"
+    root.mkdir()
+    script = root / "run.sh"
+    script.write_bytes(b"old\n")
+    name = backups.create(root, ["run.sh"], OLD, NEW, NOW)
+    manifest_path = _backup_dir(root, name) / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    for entry in manifest["files"]:
+        del entry["mode"]  # a manifest from before modes were recorded
+    manifest_path.write_text(json.dumps(manifest))
+    script.write_bytes(b"new\n")
+    script.chmod(0o755)
+
+    assert backups.restore(root, name) == ["run.sh"]
+    assert script.read_bytes() == b"old\n"
+    assert script.stat().st_mode & 0o111
+
+
+def test_restore_rejects_an_invalid_mode(tmp_path: Path) -> None:
+    root = tmp_path / "config"
+    root.mkdir()
+    (root / "a.yaml").write_bytes(b"a\n")
+    name = backups.create(root, ["a.yaml"], OLD, NEW, NOW)
+    manifest_path = _backup_dir(root, name) / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["files"][0]["mode"] = 0o120000
+    manifest_path.write_text(json.dumps(manifest))
+
+    with pytest.raises(GitSyncError, match="invalid file mode"):
+        backups.restore(root, name)
