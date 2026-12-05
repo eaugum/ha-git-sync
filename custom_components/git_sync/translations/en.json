@@ -12,7 +12,7 @@
           "token": "Access token"
         },
         "data_description": {
-          "url": "HTTPS URL of the repository, without credentials (for example https://github.com/you/ha-config.git).",
+          "url": "HTTPS URL of the repository, without credentials.",
           "branch": "Branch to sync. Git Sync never switches branches: the repository in the configuration folder must be on this branch.",
           "username": "Leave empty to use the host's convention (x-access-token for GitHub, oauth2 for GitLab).",
           "token": "Personal access token with read and write access to the repository. It is stored in the config entry and never logged."
@@ -50,7 +50,7 @@
           "token": "Access token"
         },
         "data_description": {
-          "url": "HTTPS URL of the repository, without credentials (for example https://github.com/you/ha-config.git).",
+          "url": "HTTPS URL of the repository, without credentials.",
           "branch": "Branch to sync. Git Sync never switches branches: the repository in the configuration folder must be on this branch.",
           "username": "Leave empty to use the host's convention (x-access-token for GitHub, oauth2 for GitLab).",
           "token": "Personal access token with read and write access to the repository. It is stored in the config entry and never logged."
