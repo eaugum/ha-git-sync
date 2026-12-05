@@ -6,11 +6,11 @@ import os
 from pathlib import Path
 
 import pytest
-from dulwich.graph import find_merge_base
 from dulwich.object_store import commit_tree_changes, iter_tree_contents
-from dulwich.objects import Blob
+from dulwich.objects import Blob, Commit
 
 from custom_components.git_sync.gitrepo import LocalRepo
+from custom_components.git_sync.graph import merge_bases
 from custom_components.git_sync.merge import (
     Conflict,
     Relation,
@@ -80,6 +80,33 @@ def test_relation_cases(repo):
     assert relation(repo, ahead, side) is Relation.DIVERGED
     assert relation(repo, ahead, other_root) is Relation.UNRELATED
     assert relation(repo, None, base) is Relation.UNRELATED
+
+
+def _dated(repo, parent, when, data):
+    store = repo.dulwich_repo.object_store
+    blob = Blob.from_string(data)
+    store.add_object(blob)
+    tree = commit_tree_changes(
+        store, store[parent].tree, [(b"a.yaml", 0o100644, blob.id)]
+    )
+    commit = Commit()
+    commit.tree = tree
+    commit.parents = [parent]
+    commit.author = commit.committer = AUTHOR.encode()
+    commit.author_time = commit.commit_time = when
+    commit.author_timezone = commit.commit_timezone = 0
+    commit.message = b"dated"
+    store.add_object(commit)
+    return commit.id
+
+
+def test_relation_ignores_clock_skew(repo):
+    """A commit dated before its parent must not hide the remote tip."""
+    remote = _dated(repo, _base(repo), 53, b"a: 1\n")
+    skewed = _dated(repo, remote, 2, b"a: 2\n")
+    local = _dated(repo, skewed, 34, b"a: 3\n")
+    assert relation(repo, local, remote) is Relation.REMOTE_BEHIND
+    assert relation(repo, remote, local) is Relation.LOCAL_BEHIND
 
 
 def test_clean_merge_combines_changes(repo):
@@ -253,7 +280,7 @@ def test_criss_cross_with_two_bases_conflicts(repo):
     r1 = _c(repo, b, {"y": b"2\n"})
     ml = _c(repo, l1, {"y": b"2\n"}, [l1, r1])
     mr = _c(repo, r1, {"x": b"1\n"}, [r1, l1])
-    assert len(find_merge_base(repo.dulwich_repo, [ml, mr])) == 2
+    assert len(merge_bases(repo.dulwich_repo, ml, mr)) == 2
     result = merge(repo, ml, mr)
     assert [c.path for c in result.conflicts] == ["x"]
     assert result.conflicts[0].base is None

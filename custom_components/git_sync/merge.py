@@ -12,12 +12,12 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Literal
 
-from dulwich.graph import can_fast_forward, find_merge_base
 from dulwich.merge import merge_blobs
 from dulwich.object_store import commit_tree_changes, iter_tree_contents
 from dulwich.objects import Blob, Tree
 
 from .gitrepo import LocalRepo
+from .graph import is_ancestor, merge_bases
 
 Choice = Literal["ours", "theirs"]
 _Entry = tuple[int, bytes]
@@ -66,12 +66,12 @@ def relation(repo: LocalRepo, local: bytes | None, remote: bytes | None) -> Rela
     if local == remote:
         return Relation.SAME
     dul = repo.dulwich_repo
-    if not find_merge_base(dul, [local, remote]):
-        return Relation.UNRELATED
-    if can_fast_forward(dul, remote, local):
+    if is_ancestor(dul, remote, local):
         return Relation.REMOTE_BEHIND
-    if can_fast_forward(dul, local, remote):
+    if is_ancestor(dul, local, remote):
         return Relation.LOCAL_BEHIND
+    if not merge_bases(dul, local, remote):
+        return Relation.UNRELATED
     return Relation.DIVERGED
 
 
@@ -131,9 +131,7 @@ def merge(repo: LocalRepo, local: bytes, remote: bytes) -> MergeResult:
     """
     dul = repo.dulwich_repo
     store = dul.object_store
-    bases = [
-        _entries(store, store[b].tree) for b in find_merge_base(dul, [local, remote])
-    ]
+    bases = [_entries(store, store[b].tree) for b in merge_bases(dul, local, remote)]
     if not bases:
         bases = [{}]
     ours = _entries(store, store[local].tree)
