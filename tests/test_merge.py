@@ -322,3 +322,81 @@ def test_add_add_without_base(repo):
     assert [c.path for c in result.conflicts] == ["diff"]
     assert result.conflicts[0].base is None
     assert _tree_files(repo, result.tree)["same"] == b"s\n"
+
+
+_GITLINK = 0o160000
+_SUB = b"1" * 40
+_SUB2 = b"2" * 40
+
+
+def _tc(repo, commit, changes):
+    store = repo.dulwich_repo.object_store
+    tree = commit_tree_changes(store, store[commit].tree, changes)
+    return repo.write_tree_commit(tree, [commit], AUTHOR, "x")
+
+
+def _ls(repo, tree) -> dict[str, tuple[int, bytes]]:
+    store = repo.dulwich_repo.object_store
+    return {e.path.decode(): (e.mode, e.sha) for e in iter_tree_contents(store, tree)}
+
+
+def test_gitlink_added_on_theirs_is_kept(repo):
+    base = _base(repo)
+    ours = _c(repo, base, {"a.yaml": b"a: 2\\n"})
+    theirs = _tc(
+        repo, _c(repo, base, {"b.yaml": b"x: 2\\n"}), [(b"sub", _GITLINK, _SUB)]
+    )
+    result = merge(repo, ours, theirs)
+    assert result.conflicts == ()
+    assert _ls(repo, result.tree)["sub"] == (_GITLINK, _SUB)
+
+
+def test_ours_gitlink_vs_theirs_file_conflicts(repo):
+    base = _base(repo)
+    ours = _tc(repo, base, [(b"sub", _GITLINK, _SUB)])
+    theirs = _c(repo, base, {"sub": b"file\\n"})
+    result = merge(repo, ours, theirs)
+    assert [c.path for c in result.conflicts] == ["sub"]
+    assert _ls(repo, result.tree)["sub"] == (_GITLINK, _SUB)
+    assert _ls(repo, _resolve_all(repo, result, "ours"))["sub"] == (_GITLINK, _SUB)
+    assert _ls(repo, _resolve_all(repo, result, "theirs"))["sub"][0] == 0o100644
+
+
+def test_ours_gitlink_and_theirs_path_below_it_conflict(repo):
+    base = _base(repo)
+    ours = _tc(repo, base, [(b"sub", _GITLINK, _SUB)])
+    theirs = _c(repo, base, {"sub/x": b"x\\n"})
+    result = merge(repo, ours, theirs)
+    assert sorted(c.path for c in result.conflicts) == ["sub", "sub/x"]
+    assert "sub" in _ls(repo, _resolve_all(repo, result, "ours"))
+    assert "sub/x" in _ls(repo, _resolve_all(repo, result, "theirs"))
+    with pytest.raises(ValueError):
+        resolve(repo, result, {"sub": "ours", "sub/x": "theirs"})
+
+
+def test_gitlink_deleted_by_theirs_unchanged_in_ours(repo):
+    base = _tc(repo, _base(repo), [(b"sub", _GITLINK, _SUB)])
+    ours = _c(repo, base, {"a.yaml": b"a: 2\\n"})
+    theirs = _tc(repo, base, [(b"sub", None, None)])
+    result = merge(repo, ours, theirs)
+    assert result.conflicts == ()
+    assert "sub" not in _ls(repo, result.tree)
+
+
+def test_gitlink_changed_on_both_sides_conflicts(repo):
+    base = _tc(repo, _base(repo), [(b"sub", _GITLINK, _SUB)])
+    ours = _tc(repo, base, [(b"sub", _GITLINK, _SUB2)])
+    theirs = _tc(repo, base, [(b"sub", _GITLINK, b"3" * 40)])
+    assert [c.path for c in merge(repo, ours, theirs).conflicts] == ["sub"]
+
+
+def test_file_to_symlink_plus_content_change_conflicts(repo):
+    base = _c(repo, None, {"l": b"target\\n"})
+    store = repo.dulwich_repo.object_store
+    link = Blob.from_string(b"other")
+    store.add_object(link)
+    ours = _tc(repo, base, [(b"l", 0o120000, link.id)])
+    theirs = _c(repo, base, {"l": b"target\\nmore\\n"})
+    result = merge(repo, ours, theirs)
+    assert [c.path for c in result.conflicts] == ["l"]
+    assert _ls(repo, result.tree)["l"][0] == 0o120000

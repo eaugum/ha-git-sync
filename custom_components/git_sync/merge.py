@@ -48,7 +48,10 @@ class Conflict:
 
 @dataclass(frozen=True)
 class MergeResult:
-    """The merged tree (may hold conflict markers) and its conflicts."""
+    """The merged tree and its conflicts.
+
+    Conflicted paths hold the local entry in `tree`, never conflict markers.
+    """
 
     tree: bytes
     conflicts: tuple[Conflict, ...]
@@ -76,14 +79,10 @@ _GITLINK = 0o160000
 
 
 def _entries(store, tree: bytes | None) -> dict[str, _Entry]:
-    """Flatten a tree to {path: (mode, sha)}, leaving out gitlinks."""
+    """Flatten a tree to {path: (mode, sha)}; a gitlink is an opaque entry."""
     if tree is None:
         return {}
-    return {
-        e.path.decode(): (e.mode, e.sha)
-        for e in iter_tree_contents(store, tree)
-        if e.mode != _GITLINK
-    }
+    return {e.path.decode(): (e.mode, e.sha) for e in iter_tree_contents(store, tree)}
 
 
 def _is_text(*datas: bytes) -> bool:
@@ -216,6 +215,9 @@ def _merge_content(
 ) -> _Entry | None:
     """Merge text content when both sides changed; None means conflict."""
     if base is None or ours is None or theirs is None:
+        return None
+    modes = (base[0], ours[0], theirs[0])
+    if _GITLINK in modes or len({m & 0o170000 for m in modes}) != 1:
         return None
     # Mode and content are independent: each follows the side that changed it.
     if ours[0] == theirs[0] or theirs[0] == base[0]:
