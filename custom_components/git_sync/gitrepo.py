@@ -20,7 +20,7 @@ from dulwich.object_store import commit_tree_changes, iter_tree_contents
 from dulwich.objects import Blob, Commit, Tree
 from dulwich.repo import Repo
 
-from .errors import BranchMismatch, LockHeld
+from .errors import BranchMismatch, GitSyncError, LockHeld
 from .scope import Scope, is_denied
 
 _HEADS = b"refs/heads/"
@@ -172,6 +172,11 @@ class LocalRepo:
     def set_ref(self, name: bytes, sha: bytes) -> None:
         """Point a ref at `sha`."""
         self._repo.refs[name] = sha
+
+    def update_ref(self, name: bytes, old: bytes | None, new: bytes) -> None:
+        """Move a ref from `old` to `new`; raise GitSyncError if it moved meanwhile."""
+        if not self._repo.refs.set_if_equals(name, old, new):
+            raise GitSyncError(f"{name.decode()} moved during the update")
 
     # -- index --------------------------------------------------------------
 
