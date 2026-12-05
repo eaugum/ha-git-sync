@@ -415,14 +415,33 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         )
         await self.async_refresh()
 
-    async def async_resolve(self, choices: Mapping[str, Choice]) -> bytes:
-        """Merge with the chosen sides and push the merge, then refresh."""
-        return await self._async_run(
-            self._engine.resolve_conflicts,
+    async def async_resolve(
+        self, choices: Mapping[str, Choice], expected_tip: bytes | None = None
+    ) -> bytes | None:
+        """Merge with the chosen sides and push the merge, then refresh.
+
+        Returns the pushed merge, or None if the branches no longer diverged.
+        Raises RemoteChanged if the remote tip is no longer `expected_tip`.
+        """
+        result: OutgoingResult = await self._async_run(
+            self._resolve,
             choices,
-            on_success=self._network_op_done,
+            expected_tip,
+            on_success=self._resolve_done,
             reraise=True,
         )
+        return result.pushed
+
+    def _resolve(
+        self, choices: Mapping[str, Choice], expected_tip: bytes | None
+    ) -> OutgoingResult:
+        """Resolve the conflicts (executor); `files` are the conflicted paths."""
+        head = self._engine.repo.head()
+        files = tuple(c.path for c in self._engine.conflicts())
+        sha = self._engine.resolve_conflicts(choices, expected_tip)
+        if sha == head:
+            return OutgoingResult()
+        return OutgoingResult(pushed=sha, files=files)
 
     async def async_restore_backup(self, name: str | None) -> list[str]:
         """Restore a backup (the latest by default), then refresh."""
@@ -586,16 +605,30 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         self._network_op_done(result)
         self._push_error = None
         self._delete_issue("push_rejected")
+        self._record_push(result)
+
+    @callback
+    def _resolve_done(self, result: OutgoingResult) -> None:
+        self._network_op_done(result)
         if result.pushed is not None:
-            self._last_push = dt_util.utcnow()
-            self.hass.bus.async_fire(
-                EVENT_PUSHED,
-                {
-                    "entry_id": self.config_entry.entry_id,
-                    "sha": result.pushed.decode(),
-                    "files": list(result.files),
-                },
-            )
+            self._push_error = None
+            self._delete_issue("push_rejected")
+        self._record_push(result)
+
+    @callback
+    def _record_push(self, result: OutgoingResult) -> None:
+        """Set `last_push` and fire `git_sync_pushed` if something was pushed."""
+        if result.pushed is None:
+            return
+        self._last_push = dt_util.utcnow()
+        self.hass.bus.async_fire(
+            EVENT_PUSHED,
+            {
+                "entry_id": self.config_entry.entry_id,
+                "sha": result.pushed.decode(),
+                "files": list(result.files),
+            },
+        )
 
     # -- state ----------------------------------------------------------------
 

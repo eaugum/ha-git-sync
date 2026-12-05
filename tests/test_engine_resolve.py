@@ -10,6 +10,7 @@ from dulwich.repo import Repo
 from gitutil import BRANCH, make_remote_commit, remote_file, remote_tip
 
 from custom_components.git_sync.engine import MERGE_MESSAGE, MERGED_REF, SyncEngine
+from custom_components.git_sync.errors import RemoteChanged
 
 NOW = datetime(2026, 12, 5, 13, 14, 15, tzinfo=UTC)
 HA = b"- id: ha\n"
@@ -107,3 +108,29 @@ def test_conflicts_recomputed_each_call(
 
     engine.fetch()
     assert engine.conflicts() == ()
+
+
+def test_resolve_raises_remote_changed_when_tip_moved(
+    engine: SyncEngine, bare_remote: Path, config_dir: Path
+) -> None:
+    shown = _diverge(engine, bare_remote, config_dir)
+    head = engine.repo.head()
+    moved = make_remote_commit(bare_remote, BRANCH, {"automations.yaml": b"- x\n"})
+
+    with pytest.raises(RemoteChanged):
+        engine.resolve_conflicts({"automations.yaml": "ours"}, expected_tip=shown)
+
+    assert remote_tip(bare_remote, BRANCH) == moved
+    assert engine.repo.get_ref(b"refs/git_sync/remote/main") == moved
+    assert engine.repo.get_ref(MERGED_REF) is None
+    assert engine.repo.head() == head
+
+
+def test_resolve_with_current_expected_tip_pushes(
+    engine: SyncEngine, bare_remote: Path, config_dir: Path
+) -> None:
+    shown = _diverge(engine, bare_remote, config_dir)
+
+    sha = engine.resolve_conflicts({"automations.yaml": "ours"}, expected_tip=shown)
+
+    assert remote_tip(bare_remote, BRANCH) == sha
