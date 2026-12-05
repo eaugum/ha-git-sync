@@ -20,7 +20,7 @@
       },
       "local_repo": {
         "title": "Local repository",
-        "description": "{state}\n\nThe configuration folder is used in place. Nothing is written until you confirm the first sync."
+        "description": "{state}\n\nThe configuration folder is used in place. Setup never changes the files in it; only the git repository's commits and refs are updated (the remote is fetched while planning, and the first sync commits and pushes when you confirm)."
       },
       "scope": {
         "title": "What to sync",
@@ -38,11 +38,11 @@
       },
       "confirm": {
         "title": "Confirm the first sync",
-        "description": "Home Assistant's files are the source of truth. Nothing in the configuration folder is changed.\n\n{kind}\n\nThese files will change on the branch:\n{will_change}\n\nProtected files that were tracked and will be removed from the branch (the files on disk stay):\n{denied_tracked}"
+        "description": "Home Assistant's files are the source of truth. The files in the configuration folder are never changed by setup. When you confirm, the git repository's commits and refs are updated: Home Assistant's state is committed and pushed.\n\n{kind}\n\nThese files will change on the branch:\n{will_change}\n\nProtected files that were tracked and will be removed from the branch (the files on disk stay):\n{denied_tracked}"
       },
       "reconfigure": {
         "title": "Reconfigure the remote",
-        "description": "Change the remote URL, branch or credentials. Leave the token empty to keep the current one. The repository in the configuration folder stays where it is.",
+        "description": "Change the remote URL, branch or credentials. Leave the token empty to keep the current one (only allowed when the host stays the same). The repository in the configuration folder stays where it is.",
         "data": {
           "url": "Remote URL",
           "branch": "Branch",
@@ -67,12 +67,14 @@
       "secrets_found": "Suspected secrets were found in files about to be committed. Nothing was pushed. Move the values to secrets.yaml (and reference them with !secret), then submit again:\n\n{findings}",
       "push_rejected": "The remote refused the push. The branch may be protected; Git Sync never force-pushes.",
       "lock_held": "Another git process holds the repository lock (.git/index.lock). Wait for it to finish and submit again.",
-      "unknown": "Unexpected error; see the log for details."
+      "unknown": "Unexpected error; see the log for details.",
+      "token_required": "The host changed: enter the access token for the new host. The stored token is never sent to a different host."
     },
     "abort": {
       "already_configured": "This repository and branch are already configured.",
       "branch_mismatch": "The repository in the configuration folder is on {found}, but `{expected}` was requested. Git Sync never switches branches: check out `{expected}` or choose that branch.",
-      "reconfigure_successful": "The remote settings were updated."
+      "reconfigure_successful": "The remote settings were updated.",
+      "single_instance_allowed": "Git Sync is already configured. Only one entry is possible, because it syncs the configuration folder's single repository."
     }
   },
   "options": {

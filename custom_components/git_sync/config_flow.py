@@ -1,8 +1,8 @@
 """Config flow for Git Sync: remote → local repository → scope → confirm.
 
-Every filesystem, git and network call runs in the executor. Nothing is
-written to the configuration directory before the user confirms the first
-sync.
+Every filesystem, git and network call runs in the executor. Files in the
+configuration directory are never changed; planning only fetches into the git
+repository, and commits and pushes happen when the user confirms.
 """
 
 from __future__ import annotations
@@ -149,6 +149,10 @@ def _url_error(url: str) -> str | None:
     return None
 
 
+def _host(url: str) -> str:
+    return (urlsplit(url).hostname or "").lower()
+
+
 def _branch_valid(branch: str) -> bool:
     return bool(branch) and check_ref_format(b"refs/heads/" + branch.encode())
 
@@ -285,10 +289,14 @@ class GitSyncConfigFlow(ConfigFlow, domain=DOMAIN):
             CONF_USERNAME: (user_input.get(CONF_USERNAME) or "").strip() or None,
             CONF_TOKEN: user_input.get(CONF_TOKEN) or None,
         }
-        if current is not None and data[CONF_TOKEN] is None:
-            data[CONF_TOKEN] = current.data.get(CONF_TOKEN)
         if error := _url_error(data[CONF_URL]):
             return data, {CONF_URL: error}
+        if current is not None and data[CONF_TOKEN] is None:
+            stored = current.data.get(CONF_TOKEN)
+            if stored and _host(data[CONF_URL]) != _host(current.data[CONF_URL]):
+                # Never send the stored token to a different host.
+                return data, {CONF_TOKEN: "token_required"}
+            data[CONF_TOKEN] = stored
         if not _branch_valid(data[CONF_BRANCH]):
             return data, {CONF_BRANCH: "invalid_branch"}
 

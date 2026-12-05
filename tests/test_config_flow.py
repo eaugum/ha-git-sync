@@ -11,8 +11,10 @@ import pytest
 from gitutil import AUTHOR, BRANCH, make_remote_commit, remote_file, remote_tip
 from homeassistant import config_entries
 from homeassistant.data_entry_flow import FlowResultType
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.git_sync import const
+from custom_components.git_sync.config_flow import unique_id
 from custom_components.git_sync.const import DEFAULT_INCLUDE, DOMAIN
 from custom_components.git_sync.errors import AuthError, RemoteUnreachable
 from custom_components.git_sync.gitrepo import LocalRepo
@@ -335,19 +337,25 @@ async def test_confirm_secrets_found(hass, config_dir: Path, bare_remote: Path) 
     assert remote_file(bare_remote, BRANCH, "automations.yaml") == b"[]\n"
 
 
-async def test_duplicate_aborts(hass, bare_remote: Path) -> None:
+async def test_single_instance_aborts(hass, bare_remote: Path) -> None:
     result = await _finish(hass, await _to_confirm(hass, bare_remote))
     assert result["type"] is FlowResultType.CREATE_ENTRY
 
     result = await _start(hass)
-    with patch("custom_components.git_sync.config_flow.remote.ls_remote") as ls_remote:
-        result = await hass.config_entries.flow.async_configure(
-            result["flow_id"],
-            _remote_input(bare_remote, url=f"FILE://{bare_remote}/"),
-        )
+
     assert result["type"] is FlowResultType.ABORT
-    assert result["reason"] == "already_configured"
-    ls_remote.assert_not_called()
+    assert result["reason"] == "single_instance_allowed"
+
+
+def test_unique_id_is_normalised() -> None:
+    # With a single config entry allowed, the unique id mostly guards
+    # reconfigure; check the normalisation directly.
+    assert unique_id("HTTPS://GitHub.com/Me/Repo.git/", "main") == (
+        "https://github.com/Me/Repo#main"
+    )
+    assert unique_id("https://github.com/Me/Repo", "dev") == (
+        "https://github.com/Me/Repo#dev"
+    )
 
 
 # -- reconfigure ----------------------------------------------------------------
@@ -388,6 +396,42 @@ async def test_reconfigure_branch_mismatch(
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "branch_mismatch"
     assert entry.data["branch"] == BRANCH
+
+
+async def test_reconfigure_token_not_reused_for_other_host(hass) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id="https://git.example.com/me/ha#main",
+        data={
+            "url": "https://git.example.com/me/ha.git",
+            "branch": "main",
+            "username": None,
+            "token": "old-token",
+        },
+    )
+    entry.add_to_hass(hass)
+    result = await entry.start_reconfigure_flow(hass)
+    other = {"url": "https://evil.example.net/me/ha.git", "branch": "main"}
+
+    with patch("custom_components.git_sync.config_flow.remote.ls_remote") as ls_remote:
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], other
+        )
+        assert result["type"] is FlowResultType.FORM
+        assert result["errors"] == {"token": "token_required"}
+        ls_remote.assert_not_called()
+
+        with patch("custom_components.git_sync.async_setup_entry", return_value=True):
+            result = await hass.config_entries.flow.async_configure(
+                result["flow_id"],
+                {"url": "https://GIT.example.com/me/other.git", "branch": "main"},
+            )
+            await hass.async_block_till_done()
+
+    assert result["reason"] == "reconfigure_successful"
+    assert ls_remote.call_args.args[0].token == "old-token"
+    assert entry.data["token"] == "old-token"
+    assert entry.data["url"] == "https://GIT.example.com/me/other.git"
 
 
 # -- options flow -----------------------------------------------------------------
@@ -510,9 +554,15 @@ def test_translations_match_strings() -> None:
         "remote_changed",
         "secrets_found",
         "push_rejected",
+        "token_required",
     ):
         assert key in config["error"]
-    for key in ("already_configured", "branch_mismatch", "reconfigure_successful"):
+    for key in (
+        "already_configured",
+        "branch_mismatch",
+        "reconfigure_successful",
+        "single_instance_allowed",
+    ):
         assert key in config["abort"]
     for step in ("user", "local_repo", "scope", "confirm", "reconfigure"):
         assert "title" in config["step"][step]
