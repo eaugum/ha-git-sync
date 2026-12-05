@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import difflib
 import os
+import stat
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
+from dulwich.index import IndexEntry, index_entry_from_stat
 from dulwich.object_store import iter_tree_contents
+from dulwich.objects import Blob
 from dulwich.walk import Walker
 
-from . import remote
-from .errors import PushRejected
+from . import backups, remote
+from .errors import ConflictsOpen, GitSyncError, PushRejected, SecretsFound
 from .gitrepo import LocalRepo
 from .merge import Conflict, Relation, merge, relation
 from .remote import RemoteConfig
@@ -26,6 +29,7 @@ REMOTE_REF_PREFIX = b"refs/git_sync/remote/"
 MAX_INCOMING_COMMITS = 50
 _GITLINK = 0o160000
 _SYMLINK = 0o120000
+_EXECUTABLE = 0o100755
 # Above this many line pairs, line counts use a linear approximation.
 _EXACT_DIFF_LIMIT = 4_000_000
 MERGE_MESSAGE = "Merge remote changes into Home Assistant"
@@ -94,6 +98,16 @@ class Incoming:
     commits: tuple[IncomingCommit, ...]
     files: tuple[FileChange, ...]
     not_applied: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class InstallResult:
+    """What one Install did."""
+
+    old: bytes
+    new: bytes
+    files: tuple[str, ...]
+    backup: str | None
 
 
 def _decode(data: bytes) -> str | None:
@@ -337,3 +351,103 @@ class SyncEngine:
             if len(commits) == MAX_INCOMING_COMMITS:
                 break
         return Incoming(head, tip, tuple(commits), tuple(files), tuple(not_applied))
+
+    def install(self, now: datetime) -> InstallResult:
+        """Bring the in-scope working tree and the branch to the remote tip.
+
+        Runs an outgoing sync first, backs up every file it will change, then
+        writes and deletes only in-scope files and moves the branch.
+        """
+        out = self.outgoing_sync()
+        if out.findings:
+            raise SecretsFound(list(out.findings))
+        if out.conflicts:
+            raise ConflictsOpen(f"{len(out.conflicts)} conflicting file(s)")
+        repo = self._repo
+        root = self.root
+        branch = self.cfg.remote.branch
+        with repo.lock() as lock:
+            repo.ensure_branch(branch)
+            # Recomputed under the lock, so the tip cannot move under us.
+            inc = self.incoming()
+            if inc is None:
+                raise GitSyncError("nothing to install")
+            scope = self._scope()
+            target = self._entries(inc.latest)
+            changes = {f.path: target.get(f.path) for f in inc.files}
+            # Validate every path before anything is written.
+            for path in changes:
+                if not scope.matches(path):
+                    raise GitSyncError(f"{path!r} is outside the sync scope")
+                backups.check_path(root, path)
+            dirty = sorted(changes.keys() & set(repo.status(scope).changed))
+            if dirty:
+                raise GitSyncError(
+                    f"local changes appeared during install: {', '.join(dirty)}"
+                )
+            backup = None
+            if changes:
+                backup = backups.create(
+                    root,
+                    changes,
+                    inc.installed.decode(),
+                    inc.latest.decode(),
+                    now,
+                )
+            store = repo.dulwich_repo.object_store
+            for path, entry in sorted(changes.items()):
+                if entry is None:
+                    backups.delete_file(root, path)
+                else:
+                    mode, sha = entry
+                    backups.write_file(
+                        root, path, store[sha].data, executable=mode == _EXECUTABLE
+                    )
+            repo.update_ref(b"refs/heads/" + branch.encode(), inc.installed, inc.latest)
+            lock.entries = self._index_for(inc.latest, scope)
+            lock.commit()
+        backups.prune(root)
+        return InstallResult(inc.installed, inc.latest, tuple(sorted(changes)), backup)
+
+    def _index_for(self, commit: bytes, scope: Scope) -> dict[bytes, IndexEntry]:
+        """Index entries for a commit's whole tree.
+
+        In-scope files whose disk content matches get real stat data; every
+        other entry gets zeroed stat data, which makes git rehash it.
+        """
+        store = self._repo.dulwich_repo.object_store
+        entries: dict[bytes, IndexEntry] = {}
+        for e in iter_tree_contents(store, store[commit].tree):
+            path = e.path.decode()
+            entry = None
+            if e.mode not in (_GITLINK, _SYMLINK) and scope.matches(path):
+                entry = self._matching_entry(path, e.mode, e.sha)
+            entries[e.path] = entry or IndexEntry(
+                ctime=0,
+                mtime=0,
+                dev=0,
+                ino=0,
+                mode=e.mode,
+                uid=0,
+                gid=0,
+                size=0,
+                sha=e.sha,
+            )
+        return entries
+
+    def _matching_entry(self, rel: str, mode: int, sha: bytes) -> IndexEntry | None:
+        full = self.root / rel
+        try:
+            st = os.lstat(full)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            data = full.read_bytes()
+        except OSError:
+            return None
+        if Blob.from_string(data).id != sha:
+            return None
+        return index_entry_from_stat(st, sha, mode)
+
+    def restore_backup(self, name: str | None) -> list[str]:
+        """Restore a backup (the latest by default); return the changed paths."""
+        return backups.restore(self.root, name)
