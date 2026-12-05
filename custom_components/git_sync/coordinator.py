@@ -395,9 +395,13 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         )
         return self._run_error
 
-    async def async_fetch(self) -> None:
-        """Fetch only, then refresh."""
+    async def async_fetch(self) -> str | None:
+        """Fetch only, then refresh.
+
+        Returns None if the fetch succeeded, else why it failed or did not run.
+        """
         await self._async_run(self._engine.fetch, on_success=self._network_op_done)
+        return self._run_error
 
     async def async_install(self) -> InstallResult:
         """Install the remote tip into the working tree, then report on it.

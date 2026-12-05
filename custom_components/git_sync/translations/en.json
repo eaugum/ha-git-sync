@@ -114,6 +114,27 @@
       "confirm_required": "Tick the box to confirm, or go back and keep the secret scan on."
     }
   },
+  "entity": {
+    "sensor": {
+      "last_push": {
+        "name": "Last push"
+      },
+      "last_fetch": {
+        "name": "Last fetch"
+      },
+      "status": {
+        "name": "Status",
+        "state": {
+          "in_sync": "In sync",
+          "pushing": "Pushing",
+          "incoming": "Incoming changes",
+          "conflict": "Conflict",
+          "blocked_secret": "Blocked by suspected secret",
+          "error": "Error"
+        }
+      }
+    }
+  },
   "issues": {
     "auth_failed": {
       "title": "Git Sync: the remote rejected the credentials",
@@ -223,6 +244,33 @@
     },
     "install_still_running": {
       "message": "The install is taking longer than expected and is still running in the background. A notification follows when it finishes."
+    },
+    "entry_not_found": {
+      "message": "No Git Sync entry with ID {entry_id}."
+    },
+    "entry_not_loaded": {
+      "message": "The Git Sync entry {entry_id} is not loaded."
+    },
+    "no_loaded_entries": {
+      "message": "No Git Sync entry is loaded."
+    },
+    "entry_required": {
+      "message": "There is more than one Git Sync entry: choose the config entry to restore."
+    },
+    "no_backups": {
+      "message": "There are no install backups to restore."
+    },
+    "unknown_backup": {
+      "message": "There is no install backup named {backup}."
+    },
+    "sync_failed": {
+      "message": "Sync failed: {error}"
+    },
+    "fetch_failed": {
+      "message": "Fetch failed: {error}"
+    },
+    "restore_failed": {
+      "message": "Restore failed: {error}"
     }
   },
   "selector": {
@@ -230,6 +278,42 @@
       "options": {
         "ours": "Keep Home Assistant version",
         "theirs": "Use remote version"
+      }
+    }
+  },
+  "services": {
+    "sync_now": {
+      "name": "Sync now",
+      "description": "Commits the local changes in scope, fetches the remote and pushes (merging first if both sides changed).",
+      "fields": {
+        "config_entry_id": {
+          "name": "Config entry",
+          "description": "The Git Sync entry to use. Defaults to every loaded entry."
+        }
+      }
+    },
+    "fetch": {
+      "name": "Fetch",
+      "description": "Fetches the remote branch so the update entity shows incoming changes. Nothing is installed.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Config entry",
+          "description": "The Git Sync entry to use. Defaults to every loaded entry."
+        }
+      }
+    },
+    "restore_backup": {
+      "name": "Restore backup",
+      "description": "Puts back the files an install changed, from one of the install backups, then syncs them to the remote.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Config entry",
+          "description": "The Git Sync entry to use. Required when there is more than one entry."
+        },
+        "backup": {
+          "name": "Backup",
+          "description": "The backup name (for example 20261205-101500). Defaults to the latest backup."
+        }
       }
     }
   }

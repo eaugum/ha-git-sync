@@ -1,0 +1,13 @@
+{
+  "services": {
+    "sync_now": {
+      "service": "mdi:source-branch-sync"
+    },
+    "fetch": {
+      "service": "mdi:download"
+    },
+    "restore_backup": {
+      "service": "mdi:backup-restore"
+    }
+  }
+}

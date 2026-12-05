@@ -1,0 +1,26 @@
+sync_now:
+  fields:
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: git_sync
+fetch:
+  fields:
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: git_sync
+restore_backup:
+  fields:
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: git_sync
+    backup:
+      required: false
+      example: "20261205-101500"
+      selector:
+        text:
