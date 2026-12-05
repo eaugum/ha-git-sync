@@ -65,15 +65,18 @@ def engine(engine_factory):
 def setup_entry(hass, config_dir: Path, bare_remote: Path):
     """Return an async factory that sets up a Git Sync entry on a seeded repo.
 
-    Keyword arguments become the entry's options.
+    Keyword arguments become the entry's options; `prepare` runs after the
+    repository is seeded and before the entry is set up.
     """
     from gitutil import BRANCH, seed_repo
     from pytest_homeassistant_custom_component.common import MockConfigEntry
 
     from custom_components.git_sync.const import DOMAIN
 
-    async def _setup(**options) -> MockConfigEntry:
+    async def _setup(*, prepare=None, **options) -> MockConfigEntry:
         seed_repo(config_dir, bare_remote)
+        if prepare is not None:
+            prepare()
         hass.config.config_dir = str(config_dir)
         entry = MockConfigEntry(
             domain=DOMAIN,

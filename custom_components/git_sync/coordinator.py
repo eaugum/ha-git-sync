@@ -7,6 +7,7 @@ import logging
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +66,7 @@ from .remote import RemoteConfig
 from .secret_scan import SecretFinding
 
 _LOGGER = logging.getLogger(__name__)
+_STILL_RUNNING = "the previous operation is still running"
 
 type GitSyncConfigEntry = ConfigEntry[GitSyncCoordinator]
 
@@ -170,6 +172,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         self._op_error: str | None = None
         self._push_error: str | None = None
         self._auth_failures = 0
+        self._orphan: asyncio.Future[Any] | None = None
         self.data = GitSyncData(status=Status.IN_SYNC)
 
     @property
@@ -220,7 +223,11 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
 
     async def _async_first_refresh(self) -> None:
         await self._async_poll()  # the baseline snapshot
-        await self._async_fetch_cycle()
+        try:
+            # Push edits made while Home Assistant was down; this also fetches.
+            await self.async_sync_now()
+        finally:
+            self._arm_fetch()
 
     # -- timers ---------------------------------------------------------------
 
@@ -251,7 +258,14 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         )
 
     async def _async_fetch_cycle(self) -> None:
-        await self.async_fetch()
+        try:
+            await self.async_fetch()
+        finally:
+            # Re-armed whatever happened, so periodic fetching never stops.
+            self._arm_fetch()
+
+    @callback
+    def _arm_fetch(self) -> None:
         if not self._stopped:
             self._fetch_unsub = async_call_later(
                 self.hass, self._fetch_delay, self._fetch_due
@@ -330,15 +344,26 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         pushing: bool = False,
         reraise: bool = False,
     ) -> Any:
-        """Run one engine call under the lock and timeout, then refresh."""
+        """Run one engine call under the lock and timeout, then refresh.
+
+        While a timed-out call is still running in the executor, nothing else
+        touches the engine: the call is skipped (an outgoing sync is retried on
+        the next poll tick).
+        """
         async with self._lock:
+            if self._orphan is not None:
+                _LOGGER.debug("A timed-out operation is still running; skipping")
+                if pushing:
+                    self._retry_sync = True
+                if reraise:
+                    raise GitSyncError(_STILL_RUNNING)
+                return None
             before = self.data
             if pushing:
                 self.data = replace(before, status=Status.PUSHING)
                 self.async_update_listeners()
             try:
-                async with asyncio.timeout(CYCLE_TIMEOUT):
-                    result = await self.hass.async_add_executor_job(func, *args)
+                result = await self._async_engine_call(func, *args, late=on_success)
             except LockHeld:
                 _LOGGER.debug("Repository is locked; skipping this cycle")
                 if pushing:
@@ -358,6 +383,39 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
             self.async_set_updated_data(await self._async_compute_data())
             return result
 
+    async def _async_engine_call(
+        self, func: Callable[..., Any], *args: Any, late: Callable[[Any], None]
+    ) -> Any:
+        """Run `func` in the executor; on timeout keep it as the orphan.
+
+        The executor thread cannot be stopped, so a timed-out call keeps
+        running. It is remembered in `_orphan` until it finishes; its result
+        is then processed with `late` and the state is refreshed.
+        """
+        future = self.hass.async_add_executor_job(func, *args)
+        try:
+            async with asyncio.timeout(CYCLE_TIMEOUT):
+                return await asyncio.shield(future)
+        except TimeoutError:
+            if not future.done():
+                self._orphan = future
+                # An asyncio future: the callback runs on the event loop.
+                future.add_done_callback(partial(self._orphan_done, late))
+            raise
+
+    @callback
+    def _orphan_done(self, late: Callable[[Any], None], future: asyncio.Future) -> None:
+        self._orphan = None
+        if future.cancelled():
+            return
+        err = future.exception()
+        if err is None:
+            late(future.result())
+        elif not isinstance(err, LockHeld):
+            self._record_error(err)
+        if not self._stopped:
+            self._background(self.async_refresh(), "refresh after late operation")
+
     async def _async_update_data(self) -> GitSyncData:
         """Recompute the state (used by `async_refresh`)."""
         async with self._lock:
@@ -365,14 +423,16 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
 
     # -- bookkeeping ----------------------------------------------------------
 
-    def _record_error(self, err: Exception) -> None:
-        """Remember a failed engine call; must run inside `except`."""
+    def _record_error(self, err: BaseException) -> None:
+        """Remember a failed engine call."""
         if isinstance(err, GitSyncError):
             message = str(err) or type(err).__name__
         elif isinstance(err, TimeoutError):
             message = f"the operation timed out after {CYCLE_TIMEOUT} s"
+            if self._orphan is not None:
+                message += f"; {_STILL_RUNNING}"
         else:
-            _LOGGER.exception("Unexpected error in Git Sync")
+            _LOGGER.error("Unexpected error in Git Sync", exc_info=err)
             message = f"unexpected error ({type(err).__name__})"
         _LOGGER.debug("Git Sync operation failed: %s", message)
 
@@ -408,9 +468,13 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
     def _outgoing_done(self, result: OutgoingResult) -> None:
         self._findings = result.findings
         if result.denied_tracked:
+            # A one-time notice, never deleted automatically: the commit that
+            # raises it also untracks the paths, so its condition clears at
+            # once, yet the files remain in the repository's history.
             self._create_issue(
                 "denied_tracked",
                 {"paths": "\n".join(f"- `{p}`" for p in result.denied_tracked)},
+                severity=ir.IssueSeverity.WARNING,
             )
         if result.findings:
             # Stopped before fetching: the remote was not contacted.
@@ -450,8 +514,10 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         state: _RepoState | None = None
         state_error: str | None = None
         try:
-            async with asyncio.timeout(CYCLE_TIMEOUT):
-                state = await self.hass.async_add_executor_job(self._read_state)
+            if self._orphan is None:  # else keep the previous state
+                state = await self._async_engine_call(
+                    self._read_state, late=lambda _state: None
+                )
         except GitSyncError as err:
             state_error = str(err)
         except TimeoutError:

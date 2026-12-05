@@ -339,3 +339,79 @@ async def test_unload_cancels_timers(
 
     assert calls == []
     assert remote_tip(bare_remote, BRANCH) == before
+
+
+async def test_edit_present_at_setup_is_pushed_on_startup(
+    hass, setup_entry, config_dir: Path, bare_remote: Path
+) -> None:
+    events = async_capture_events(hass, "git_sync_pushed")
+
+    entry = await setup_entry(
+        prepare=lambda: (config_dir / "automations.yaml").write_text("- id: x\n")
+    )
+
+    assert remote_file(bare_remote, BRANCH, "automations.yaml") == b"- id: x\n"
+    assert len(events) == 1
+    assert entry.runtime_data.data.status is Status.IN_SYNC
+
+
+async def test_fetch_timer_survives_unexpected_error(
+    hass, setup_entry, freezer
+) -> None:
+    await setup_entry(fetch_interval=600, scan_interval=86400)
+    calls: list[str] = []
+
+    def broken(self):
+        calls.append("fetch")
+        raise RuntimeError("boom")
+
+    with patch.object(SyncEngine, "fetch", broken):
+        await advance(hass, freezer, 600, step=600)
+        assert calls == ["fetch"]
+        await advance(hass, freezer, 600, step=600)
+        assert calls == ["fetch", "fetch"]
+
+
+async def test_timed_out_operation_blocks_engine_until_done(
+    hass, setup_entry, config_dir: Path, bare_remote: Path
+) -> None:
+    entry = await setup_entry()
+    coordinator = entry.runtime_data
+    events = async_capture_events(hass, "git_sync_pushed")
+    release = threading.Event()
+    original_sync = SyncEngine.outgoing_sync
+    original_fetch = SyncEngine.fetch
+    fetches: list[str] = []
+
+    def slow_sync(self):
+        assert release.wait(10)
+        return original_sync(self)
+
+    def counting_fetch(self):
+        fetches.append("fetch")
+        return original_fetch(self)
+
+    (config_dir / "automations.yaml").write_text("- id: late\n")
+    with (
+        patch("custom_components.git_sync.coordinator.CYCLE_TIMEOUT", 0.05),
+        patch.object(SyncEngine, "outgoing_sync", slow_sync),
+        patch.object(SyncEngine, "fetch", counting_fetch),
+    ):
+        await coordinator.async_sync_now()
+        assert coordinator.data.status is Status.ERROR
+        assert "still running" in coordinator.data.error
+
+        await coordinator.async_fetch()
+        assert fetches == []
+        assert events == []
+
+        release.set()
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+        assert remote_file(bare_remote, BRANCH, "automations.yaml") == (b"- id: late\n")
+        assert len(events) == 1
+        assert coordinator.data.status is Status.IN_SYNC
+        assert coordinator.data.last_push is not None
+
+        await coordinator.async_fetch()
+        assert fetches == ["fetch"]
