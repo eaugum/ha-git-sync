@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from .scope import Scope, is_denied
 _HEADS = b"refs/heads/"
 _SYMREF = b"ref: "
 _GITLINK = 0o160000
+_RACY_NS = 2_000_000_000
 
 
 @dataclass(frozen=True)
@@ -214,16 +216,23 @@ class LocalRepo:
         }
 
     def _disk_sha(self, rel: str) -> bytes | None:
+        """Hash a file; None only if it is gone. Other I/O errors propagate."""
         full = self.root / rel
+        started = time.time_ns()
         try:
             st = os.lstat(full)
             cached = self._hash_cache.get(rel)
             if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
                 return cached[2]
             sha = Blob.from_string(full.read_bytes()).id
-        except OSError:
+        except FileNotFoundError, NotADirectoryError:
             return None
-        self._hash_cache[rel] = (st.st_mtime_ns, st.st_size, sha)
+        # Git's racy rule: a file modified within the timestamp granularity of
+        # this read could be rewritten unnoticed, so only cache older mtimes.
+        if st.st_mtime_ns < started - _RACY_NS:
+            self._hash_cache[rel] = (st.st_mtime_ns, st.st_size, sha)
+        else:
+            self._hash_cache.pop(rel, None)
         return sha
 
     def status(self, scope: Scope) -> WorktreeStatus:
@@ -251,6 +260,8 @@ class LocalRepo:
             elif tracked[rel][1] != sha:
                 modified.append(rel)
         deleted = [p for p in tracked if p not in on_disk]
+        for rel in self._hash_cache.keys() - on_disk:
+            del self._hash_cache[rel]
         return WorktreeStatus(
             tuple(sorted(added)),
             tuple(sorted(modified)),

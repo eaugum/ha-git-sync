@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import time
 from pathlib import Path
 
 import pytest
@@ -136,9 +138,6 @@ def test_status_detects_modify_and_delete(config_dir: Path) -> None:
     assert status.modified == ("automations.yaml",)
     assert status.deleted == ("gone.yaml",)
     assert status.changed == ("new.yaml", "automations.yaml", "gone.yaml")
-    # Same size, new content: the cache must notice via mtime.
-    (config_dir / "automations.yaml").write_text("- id: 2\n")
-    assert repo.status(_scope()).modified == ("automations.yaml",)
 
 
 def test_status_reports_denied_tracked(config_dir: Path) -> None:
@@ -172,3 +171,46 @@ def test_refs_are_reread_each_call(config_dir: Path) -> None:
     repo.set_ref(b"refs/git_sync/merged", sha)
     assert repo.get_ref(b"refs/git_sync/merged") == sha
     assert repo.get_ref(b"refs/git_sync/nope") is None
+
+
+def test_same_size_rewrite_is_detected_even_with_same_mtime(config_dir: Path) -> None:
+    repo = LocalRepo.init(config_dir, "main")
+    path = config_dir / "automations.yaml"
+    path.write_text("- id: 1\n")
+    _commit_files(
+        repo,
+        {
+            "automations.yaml": b"- id: 1\n",
+            "configuration.yaml": (config_dir / "configuration.yaml").read_bytes(),
+        },
+    )
+    assert repo.status(_scope()).is_clean
+    stamp = path.stat().st_mtime_ns
+    path.write_text("- id: 2\n")
+    os.utime(path, ns=(stamp, stamp))
+    assert repo.status(_scope()).modified == ("automations.yaml",)
+
+
+def test_old_files_are_served_from_cache_and_cache_is_pruned(config_dir: Path) -> None:
+    repo = LocalRepo.init(config_dir, "main")
+    old = time.time_ns() - 60_000_000_000
+    for name in ("automations.yaml", "configuration.yaml"):
+        os.utime(config_dir / name, ns=(old, old))
+    repo.status(_scope())
+    assert set(repo._hash_cache) == {"automations.yaml", "configuration.yaml"}
+    (config_dir / "automations.yaml").unlink()
+    repo.status(_scope())
+    assert set(repo._hash_cache) == {"configuration.yaml"}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
+def test_unreadable_tracked_file_is_not_a_deletion(config_dir: Path) -> None:
+    repo = LocalRepo.init(config_dir, "main")
+    _commit_files(repo, {"automations.yaml": b"[]\n"})
+    path = config_dir / "automations.yaml"
+    path.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            repo.status(_scope())
+    finally:
+        path.chmod(0o644)
