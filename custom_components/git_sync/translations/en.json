@@ -1,5 +1,119 @@
 {
   "title": "Git Sync",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Remote repository",
+        "description": "Where Home Assistant's configuration is synced to. The connection is checked before you continue.",
+        "data": {
+          "url": "Remote URL",
+          "branch": "Branch",
+          "username": "Username",
+          "token": "Access token"
+        },
+        "data_description": {
+          "url": "HTTPS URL of the repository, without credentials.",
+          "branch": "Branch to sync. Git Sync never switches branches: the repository in the configuration folder must be on this branch.",
+          "username": "Leave empty to use the host's convention (x-access-token for GitHub, oauth2 for GitLab).",
+          "token": "Personal access token with read and write access to the repository. It is stored in the config entry and never logged."
+        }
+      },
+      "local_repo": {
+        "title": "Local repository",
+        "description": "{state}\n\nThe configuration folder is used in place. Setup never changes the files in it; only the git repository's commits and refs are updated (the remote is fetched while planning, and the first sync commits and pushes when you confirm)."
+      },
+      "scope": {
+        "title": "What to sync",
+        "description": "Choose which files are synced and who commits. Secrets, databases, runtime state and custom components are always excluded.",
+        "data": {
+          "include": "Included paths",
+          "exclude": "Excluded paths",
+          "author_name": "Commit author name",
+          "author_email": "Commit author email"
+        },
+        "data_description": {
+          "include": "Glob patterns relative to the configuration folder. `*` stays within one folder; `**` matches any depth.",
+          "exclude": "Glob patterns to leave out, even if they are included above."
+        }
+      },
+      "confirm": {
+        "title": "Confirm the first sync",
+        "description": "Home Assistant's files are the source of truth. The files in the configuration folder are never changed by setup. When you confirm, the git repository's commits and refs are updated: Home Assistant's state is committed and pushed.\n\n{kind}\n\nThese files will change on the branch:\n{will_change}\n\nProtected files that were tracked and will be removed from the branch (the files on disk stay):\n{denied_tracked}"
+      },
+      "reconfigure": {
+        "title": "Reconfigure the remote",
+        "description": "Change the remote URL, branch or credentials. Leave the token empty to keep the current one (only allowed when the host stays the same). The repository in the configuration folder stays where it is.",
+        "data": {
+          "url": "Remote URL",
+          "branch": "Branch",
+          "username": "Username",
+          "token": "Access token"
+        },
+        "data_description": {
+          "url": "HTTPS URL of the repository, without credentials.",
+          "branch": "Branch to sync. Git Sync never switches branches: the repository in the configuration folder must be on this branch.",
+          "username": "Leave empty to use the host's convention (x-access-token for GitHub, oauth2 for GitLab).",
+          "token": "Personal access token with read and write access to the repository. It is stored in the config entry and never logged."
+        }
+      }
+    },
+    "error": {
+      "invalid_url": "The URL must use an allowed scheme (HTTPS).",
+      "credentials_in_url": "Remove the user name and password from the URL; put the token in the access token field instead.",
+      "invalid_branch": "This is not a valid branch name.",
+      "invalid_auth": "The remote rejected the credentials. Check the user name and token, and that the token can read and write the repository.",
+      "cannot_connect": "The remote could not be reached, or the repository was not found.",
+      "remote_changed": "The remote branch changed while you were reviewing. The summary above has been updated; review it and submit again.",
+      "secrets_found": "Suspected secrets were found in files about to be committed. Nothing was pushed. Move the values to secrets.yaml (and reference them with !secret), then submit again:\n\n{findings}",
+      "push_rejected": "The remote refused the push. The branch may be protected; Git Sync never force-pushes.",
+      "lock_held": "Another git process holds the repository lock (.git/index.lock). Wait for it to finish and submit again.",
+      "unknown": "Unexpected error; see the log for details.",
+      "token_required": "The host changed: enter the access token for the new host. The stored token is never sent to a different host."
+    },
+    "abort": {
+      "already_configured": "This repository and branch are already configured.",
+      "branch_mismatch": "The repository in the configuration folder is on {found}, but `{expected}` was requested. Git Sync never switches branches: check out `{expected}` or choose that branch.",
+      "reconfigure_successful": "The remote settings were updated.",
+      "single_instance_allowed": "Git Sync is already configured. Only one entry is possible, because it syncs the configuration folder's single repository."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Git Sync options",
+        "data": {
+          "include": "Included paths",
+          "exclude": "Excluded paths",
+          "author_name": "Commit author name",
+          "author_email": "Commit author email",
+          "debounce": "Push delay after the last change",
+          "scan_interval": "Fallback scan interval",
+          "fetch_interval": "Fetch interval",
+          "secret_scan": "Scan for secrets before committing"
+        },
+        "data_description": {
+          "include": "Glob patterns relative to the configuration folder. Widening the scope lists the files that would be committed before saving.",
+          "debounce": "Seconds to wait after the last detected change before committing and pushing.",
+          "scan_interval": "Seconds between full scans for changes that polling may have missed.",
+          "fetch_interval": "Seconds between checks for remote changes."
+        }
+      },
+      "confirm_disable_secret_scan": {
+        "title": "Turn off the secret scan?",
+        "description": "Without the secret scan, passwords and tokens written directly into synced files are committed and pushed to the remote. Keep secrets in secrets.yaml, which is never synced.",
+        "data": {
+          "confirm": "I understand; turn the secret scan off"
+        }
+      },
+      "confirm_scope": {
+        "title": "Confirm the wider scope",
+        "description": "These files are now in scope and differ from the last commit. They will be committed and pushed as Home Assistant changes:\n\n{paths}"
+      }
+    },
+    "error": {
+      "confirm_required": "Tick the box to confirm, or go back and keep the secret scan on."
+    }
+  },
   "issues": {
     "auth_failed": {
       "title": "Git Sync: the remote rejected the credentials",

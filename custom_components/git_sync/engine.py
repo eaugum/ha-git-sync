@@ -6,7 +6,7 @@ import difflib
 import os
 import stat
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -21,7 +21,13 @@ from dulwich.repo import MemoryRepo
 from dulwich.walk import Walker
 
 from . import backups, remote
-from .errors import ConflictsOpen, GitSyncError, PushRejected, SecretsFound
+from .errors import (
+    ConflictsOpen,
+    GitSyncError,
+    PushRejected,
+    RemoteChanged,
+    SecretsFound,
+)
 from .gitrepo import LocalRepo
 from .merge import Choice, Conflict, Relation, merge, relation, resolve
 from .remote import RemoteConfig
@@ -240,17 +246,31 @@ class SyncEngine:
             self._local = LocalRepo.open(self.root)
         return self._local
 
-    def _scope(self) -> Scope:
+    def _scope(
+        self,
+        include: Sequence[str] | None = None,
+        exclude: Sequence[str] | None = None,
+    ) -> Scope:
         # Rebuilt on every call: .gitignore files may have changed.
+        include = self.cfg.include if include is None else include
+        exclude = self.cfg.exclude if exclude is None else exclude
         if LocalRepo.exists(self.root):
-            return Scope.for_repo(self.root, self.cfg.include, self.cfg.exclude)
+            return Scope.for_repo(self.root, include, exclude)
         # No repository yet: honour the .gitignore files on disk all the same.
         manager = IgnoreFilterManager(str(self.root), [], False)
-        return Scope(
-            self.cfg.include,
-            self.cfg.exclude,
-            lambda path: bool(manager.is_ignored(path)),
-        )
+        return Scope(include, exclude, lambda path: bool(manager.is_ignored(path)))
+
+    def newly_in_scope(
+        self, include: Sequence[str], exclude: Sequence[str]
+    ) -> tuple[str, ...]:
+        """Paths a scope change would newly commit as Home Assistant changes.
+
+        These are files in the new scope but not in the current one whose
+        content differs from HEAD: untracked, modified or deleted on disk.
+        """
+        old = self._scope()
+        status = self._repo.status(self._scope(include, exclude))
+        return tuple(sorted(p for p in status.changed if not old.matches(p)))
 
     def fetch(self) -> bytes | None:
         """Fetch the remote branch; return its tip, or None if it is absent."""
@@ -562,7 +582,7 @@ class SyncEngine:
         `refs/git_sync/pre-adopt`), so the first HA commit builds on it.
         """
         cfg = self.cfg
-        stale = GitSyncError("remote changed, review again")
+        stale = RemoteChanged("remote changed, review again")
         if remote.ls_remote(cfg.remote) != plan.remote_tip:
             raise stale
         if not LocalRepo.exists(self.root):
