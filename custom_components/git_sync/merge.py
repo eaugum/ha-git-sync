@@ -277,10 +277,12 @@ def resolve(
     return _apply(store, result.tree, changes)
 
 
-def _lines(repo: LocalRepo, sha: bytes | None) -> list[str] | None:
-    """Decoded lines of a blob; None if binary."""
+def _lines(repo: LocalRepo, sha: bytes | None, mode: int | None) -> list[str] | None:
+    """Decoded lines of a blob; None if binary. A gitlink is one line."""
     if sha is None:
         return []
+    if mode == _GITLINK:
+        return [f"Subproject commit {sha.decode()}"]
     blob = repo.dulwich_repo.object_store[sha]
     assert isinstance(blob, Blob)
     data = blob.data
@@ -294,8 +296,8 @@ def _lines(repo: LocalRepo, sha: bytes | None) -> list[str] | None:
 
 def conflict_diff(repo: LocalRepo, c: Conflict, max_lines: int = 40) -> str:
     """Unified diff from ours (Home Assistant) to theirs (Remote)."""
-    ours = _lines(repo, c.ours)
-    theirs = _lines(repo, c.theirs)
+    ours = _lines(repo, c.ours, c.ours_mode)
+    theirs = _lines(repo, c.theirs, c.theirs_mode)
     head: list[str] = []
     if c.ours_mode != c.theirs_mode and c.ours_mode and c.theirs_mode:
         head = [f"mode {c.ours_mode:o} \u2192 {c.theirs_mode:o}"]

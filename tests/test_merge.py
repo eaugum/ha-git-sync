@@ -400,3 +400,21 @@ def test_file_to_symlink_plus_content_change_conflicts(repo):
     result = merge(repo, ours, theirs)
     assert [c.path for c in result.conflicts] == ["l"]
     assert _ls(repo, result.tree)["l"][0] == 0o120000
+
+
+def test_conflict_diff_renders_gitlink_sides(repo):
+    base = _base(repo)
+    ours = _tc(repo, base, [(b"sub", _GITLINK, _SUB)])
+    theirs = _c(repo, base, {"sub": b"file\n"})
+    (c,) = merge(repo, ours, theirs).conflicts
+    out = conflict_diff(repo, c)
+    assert f"-Subproject commit {_SUB.decode()}" in out
+    assert "+file" in out
+
+    base = _tc(repo, base, [(b"sub", _GITLINK, _SUB)])
+    ours = _tc(repo, base, [(b"sub", _GITLINK, _SUB2)])
+    theirs = _tc(repo, base, [(b"sub", _GITLINK, b"3" * 40)])
+    (c,) = merge(repo, ours, theirs).conflicts
+    out = conflict_diff(repo, c)
+    assert f"-Subproject commit {_SUB2.decode()}" in out
+    assert f"+Subproject commit {'3' * 40}" in out
