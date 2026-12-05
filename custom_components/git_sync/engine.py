@@ -6,25 +6,30 @@ import difflib
 import os
 import stat
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Literal
 
+from dulwich.ignore import IgnoreFilterManager
 from dulwich.index import IndexEntry, index_entry_from_stat
 from dulwich.object_store import iter_tree_contents
 from dulwich.objects import Blob
+from dulwich.repo import MemoryRepo
 from dulwich.walk import Walker
 
 from . import backups, remote
 from .errors import ConflictsOpen, GitSyncError, PushRejected, SecretsFound
 from .gitrepo import LocalRepo
-from .merge import Conflict, Relation, merge, relation
+from .merge import Choice, Conflict, Relation, merge, relation, resolve
 from .remote import RemoteConfig
-from .scope import Scope
+from .scope import Scope, is_denied
 from .secret_scan import SecretFinding, filter_allowed, scan_file
 
 MERGED_REF = b"refs/git_sync/merged"
+PRE_ADOPT_REF = b"refs/git_sync/pre-adopt"
 REMOTE_REF_PREFIX = b"refs/git_sync/remote/"
 MAX_INCOMING_COMMITS = 50
 _GITLINK = 0o160000
@@ -110,6 +115,30 @@ class InstallResult:
     backup: str | None
 
 
+class FirstSyncKind(Enum):
+    """How the remote branch relates to the local state at first sync."""
+
+    REMOTE_EMPTY = "remote_empty"
+    SHARED_HISTORY = "shared_history"
+    UNRELATED = "unrelated"
+
+
+@dataclass(frozen=True)
+class FirstSyncPlan:
+    """What a first sync would do; nothing has been written yet.
+
+    `will_change` is the in-scope diff from the remote tree to the working
+    tree: what Home Assistant's state will overwrite on the branch.
+    `denied_tracked` are deny-listed paths the first HA commit will drop.
+    """
+
+    kind: FirstSyncKind
+    remote_tip: bytes | None
+    will_change: tuple[FileChange, ...]
+    denied_tracked: tuple[str, ...]
+    new_repo: bool
+
+
 def _decode(data: bytes) -> str | None:
     if b"\x00" in data:
         return None
@@ -157,6 +186,13 @@ def _line_counts(old: bytes, new: bytes) -> tuple[int | None, int | None]:
     return added, removed
 
 
+def _file_change(path: str, old: bytes | None, new: bytes | None) -> FileChange:
+    """Describe a change from `old` to `new` content (None means absent)."""
+    added, removed = _line_counts(old or b"", new or b"")
+    change = "added" if old is None else "deleted" if new is None else "modified"
+    return FileChange(path, change, added, removed)
+
+
 def render_release_notes(inc: Incoming) -> str:
     """Render an incoming summary as Markdown release notes."""
     sections: list[str] = []
@@ -189,16 +225,32 @@ class SyncEngine:
     def __init__(self, root: Path, cfg: SyncConfig) -> None:
         self.root = Path(root)
         self.cfg = cfg
-        self._repo = LocalRepo.open(self.root)
+        self._local: LocalRepo | None = None
 
     @property
     def repo(self) -> LocalRepo:
         """The local repository."""
         return self._repo
 
+    @property
+    def _repo(self) -> LocalRepo:
+        if self._local is None:
+            if not LocalRepo.exists(self.root):
+                raise GitSyncError(f"no git repository at {self.root}")
+            self._local = LocalRepo.open(self.root)
+        return self._local
+
     def _scope(self) -> Scope:
         # Rebuilt on every call: .gitignore files may have changed.
-        return Scope.for_repo(self.root, self.cfg.include, self.cfg.exclude)
+        if LocalRepo.exists(self.root):
+            return Scope.for_repo(self.root, self.cfg.include, self.cfg.exclude)
+        # No repository yet: honour the .gitignore files on disk all the same.
+        manager = IgnoreFilterManager(str(self.root), [], False)
+        return Scope(
+            self.cfg.include,
+            self.cfg.exclude,
+            lambda path: bool(manager.is_ignored(path)),
+        )
 
     def fetch(self) -> bytes | None:
         """Fetch the remote branch; return its tip, or None if it is absent."""
@@ -324,17 +376,13 @@ class SyncEngine:
             if under_link or special or not scope.matches(path):
                 not_applied.append(path)
                 continue
-            old_data = store[before[1]].data if before else b""
-            new_data = store[after[1]].data if after else b""
-            added, removed = _line_counts(old_data, new_data)
-            change = (
-                "added"
-                if before is None
-                else "deleted"
-                if after is None
-                else "modified"
+            files.append(
+                _file_change(
+                    path,
+                    store[before[1]].data if before else None,
+                    store[after[1]].data if after else None,
+                )
             )
-            files.append(FileChange(path, change, added, removed))
         walker = Walker(store, include=[tip], exclude=[head])
         commits = []
         for entry in walker:
@@ -451,3 +499,125 @@ class SyncEngine:
     def restore_backup(self, name: str | None) -> list[str]:
         """Restore a backup (the latest by default); return the changed paths."""
         return backups.restore(self.root, name)
+
+    # -- first sync -----------------------------------------------------------
+
+    def plan_first_sync(self) -> FirstSyncPlan:
+        """Work out what a first sync would do; never writes to the config dir.
+
+        An existing repository gets the remote fetched into it (objects and
+        the remote tracking ref only). Without one, the remote is fetched into
+        memory and the local state is empty.
+        """
+        new_repo = not LocalRepo.exists(self.root)
+        repo = LocalRepo(self.root, MemoryRepo()) if new_repo else self._repo
+        tip = remote.fetch(repo, self.cfg.remote)
+        head = None if new_repo else repo.head()
+        if tip is None:
+            kind = FirstSyncKind.REMOTE_EMPTY
+        elif head is None or relation(repo, head, tip) is Relation.UNRELATED:
+            kind = FirstSyncKind.UNRELATED
+        else:
+            kind = FirstSyncKind.SHARED_HISTORY
+
+        # The tree the first HA commit builds on decides gitlinks and denials.
+        parent = tip if kind is FirstSyncKind.UNRELATED else head
+        store = repo.dulwich_repo.object_store
+        gitlinks = (
+            set()
+            if parent is None
+            else {
+                e.path.decode()
+                for e in iter_tree_contents(store, store[parent].tree)
+                if e.mode == _GITLINK
+            }
+        )
+        scope = self._scope()
+        theirs = repo.tree_files(tip, scope)
+        disk: dict[str, bytes] = {}
+        for rel in scope.iter_files(self.root):
+            if any(rel.startswith(g + "/") for g in gitlinks):
+                continue
+            read = repo.read_file(rel)
+            if read is not None:
+                disk[rel] = read[1]
+        changes: list[FileChange] = []
+        for path in sorted(theirs.keys() | disk.keys()):
+            entry, data = theirs.get(path), disk.get(path)
+            if entry is not None and data is not None:
+                if Blob.from_string(data).id == entry[1]:
+                    continue
+            changes.append(
+                _file_change(path, store[entry[1]].data if entry else None, data)
+            )
+
+        denied = tuple(sorted(p for p in repo.tree_files(parent, None) if is_denied(p)))
+        return FirstSyncPlan(kind, tip, tuple(changes), denied, new_repo)
+
+    def apply_first_sync(self, plan: FirstSyncPlan) -> OutgoingResult:
+        """Make Home Assistant's state the branch tip and push it.
+
+        Never writes to the working tree. For unrelated histories the branch
+        is re-pointed at the remote tip (the old HEAD is kept as
+        `refs/git_sync/pre-adopt`), so the first HA commit builds on it.
+        """
+        cfg = self.cfg
+        stale = GitSyncError("remote changed, review again")
+        if remote.ls_remote(cfg.remote) != plan.remote_tip:
+            raise stale
+        if not LocalRepo.exists(self.root):
+            self._local = LocalRepo.init(self.root, cfg.remote.branch)
+        repo = self._repo
+        tip = remote.fetch(repo, cfg.remote)
+        if tip != plan.remote_tip:
+            raise stale
+        if plan.kind is FirstSyncKind.UNRELATED and tip is not None:
+            branch_ref = b"refs/heads/" + cfg.remote.branch.encode()
+            with repo.lock() as lock:
+                repo.ensure_branch(cfg.remote.branch)
+                head = repo.head()
+                if head is not None:
+                    if relation(repo, head, tip) is not Relation.UNRELATED:
+                        raise stale
+                    repo.set_ref(PRE_ADOPT_REF, head)
+                repo.update_ref(branch_ref, head, tip)
+                lock.entries = self._index_for(tip, self._scope())
+                lock.commit()
+        return self.outgoing_sync()
+
+    # -- conflicts ------------------------------------------------------------
+
+    def conflicts(self) -> tuple[Conflict, ...]:
+        """Recompute the open conflicts from HEAD and the fetched remote tip."""
+        repo = self._repo
+        head = repo.head()
+        tip = repo.get_ref(REMOTE_REF_PREFIX + self.cfg.remote.branch.encode())
+        if head is None or tip is None:
+            return ()
+        if relation(repo, head, tip) is not Relation.DIVERGED:
+            return ()
+        return merge(repo, head, tip).conflicts
+
+    def resolve_conflicts(self, choices: Mapping[str, Choice]) -> bytes:
+        """Merge the remote tip with the chosen sides and push the merge.
+
+        HEAD and the working tree are left alone; a "theirs" choice reaches
+        disk only through Install. Raises ValueError if a conflict has no
+        choice. If the branches no longer diverge, returns HEAD unchanged.
+        """
+        cfg = self.cfg
+        repo = self._repo
+        with repo.lock():
+            repo.ensure_branch(cfg.remote.branch)
+            head = repo.head()
+            if head is None:
+                raise GitSyncError("nothing to resolve: the branch has no commits")
+            tip = remote.fetch(repo, cfg.remote)
+            if relation(repo, head, tip) is not Relation.DIVERGED:
+                return head
+            tree = resolve(repo, merge(repo, head, tip), choices)
+            sha = repo.write_tree_commit(tree, [head, tip], cfg.author, MERGE_MESSAGE)
+            remote.push(repo, cfg.remote, sha)
+            self._record_pushed(sha)
+            repo.set_ref(MERGED_REF, sha)
+            return sha
