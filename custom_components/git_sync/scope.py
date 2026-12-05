@@ -59,6 +59,9 @@ def _tails(path: str) -> Iterator[str]:
 
 def is_denied(path: str) -> bool:
     """Return True if the path (or a tail of it) matches the hard deny list."""
+    if ".git" in path.split("/"):
+        # A bare `.git` file (submodule/worktree pointer) is not matched by `.git/**`.
+        return True
     return any(_glob_match(p, tail) for tail in _tails(path) for p in DENY_PATTERNS)
 
 

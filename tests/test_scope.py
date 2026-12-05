@@ -137,3 +137,13 @@ def test_iter_files_skips_symlinks(tmp_path):
     _touch(tmp_path, "other/b.yaml")
     (tmp_path / "packages").symlink_to(tmp_path / "other")
     assert list(Scope(DEFAULT_INCLUDE, []).iter_files(tmp_path)) == ["real.yaml"]
+
+
+def test_git_file_is_denied_at_any_depth(tmp_path):
+    assert is_denied(".git")
+    assert is_denied("esphome/.git")
+    _touch(tmp_path, "esphome/.git", "gitdir: ../x")
+    _touch(tmp_path, "esphome/node.yaml")
+    s = Scope(["**"], [])
+    assert not s.matches("esphome/.git")
+    assert list(s.iter_files(tmp_path)) == ["esphome/node.yaml"]
