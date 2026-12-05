@@ -5,58 +5,23 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from gitutil import make_remote_commit, remote_file, remote_tip
+from gitutil import (
+    AUTHOR,
+    BRANCH,
+    engine_cfg,
+    make_remote_commit,
+    remote_file,
+    remote_tip,
+)
 
 from custom_components.git_sync import engine as engine_module
-from custom_components.git_sync.const import DEFAULT_INCLUDE
-from custom_components.git_sync.engine import OutgoingResult, SyncConfig, SyncEngine
+from custom_components.git_sync.engine import OutgoingResult, SyncEngine
 from custom_components.git_sync.errors import LockHeld, PushRejected
 from custom_components.git_sync.gitrepo import LocalRepo
-from custom_components.git_sync.remote import RemoteConfig, push
-from custom_components.git_sync.scope import Scope
 from custom_components.git_sync.secret_scan import scan_file
 
-BRANCH = "main"
-AUTHOR = "Test User <test@example.com>"
 MERGED = b"refs/git_sync/merged"
 SECRET = "api_key: abcdef123456\n"
-
-
-def _cfg(bare: Path, **kwargs) -> SyncConfig:
-    return SyncConfig(
-        remote=RemoteConfig(url=str(bare), branch=BRANCH, username=None, token=None),
-        include=tuple(DEFAULT_INCLUDE),
-        exclude=(),
-        author_name="Test User",
-        author_email="test@example.com",
-        **kwargs,
-    )
-
-
-def _seed(config_dir: Path, bare_remote: Path) -> None:
-    """Commit the initial in-scope state and push it to the remote."""
-    repo = LocalRepo.init(config_dir, BRANCH)
-    scope = Scope.for_repo(config_dir, DEFAULT_INCLUDE, ())
-    with repo.lock() as lock:
-        repo.commit_worktree(scope, repo.status(scope), AUTHOR, lock)
-    push(repo, _cfg(bare_remote).remote, repo.head())
-
-
-@pytest.fixture
-def engine_factory(config_dir: Path, bare_remote: Path):
-    """Build an engine on a seeded config dir; kwargs go to SyncConfig."""
-    _seed(config_dir, bare_remote)
-
-    def factory(**kwargs) -> SyncEngine:
-        return SyncEngine(config_dir, _cfg(bare_remote, **kwargs))
-
-    return factory
-
-
-@pytest.fixture
-def engine(engine_factory) -> SyncEngine:
-    """An engine on a config dir whose initial state is already pushed."""
-    return engine_factory()
 
 
 def _parents(repo: LocalRepo, sha: bytes) -> list[bytes]:
@@ -286,7 +251,7 @@ def test_unrelated_remote_history_raises(
 
     other = make_bare(tmp_path / "other.git")
     make_remote_commit(other, BRANCH, {"configuration.yaml": b"x: 1\n"})
-    engine = SyncEngine(config_dir, _cfg(other))
+    engine = SyncEngine(config_dir, engine_cfg(other))
 
     with pytest.raises(PushRejected, match="unrelated"):
         engine.outgoing_sync()
@@ -312,7 +277,7 @@ def test_empty_repo_and_empty_remote_push_nothing(
 ) -> None:
     root = tmp_path / "empty"
     LocalRepo.init(root, BRANCH)
-    engine = SyncEngine(root, _cfg(bare_remote))
+    engine = SyncEngine(root, engine_cfg(bare_remote))
 
     result = engine.outgoing_sync()
 
@@ -343,3 +308,20 @@ def test_file_rewritten_after_scan_commits_scanned_bytes(
     assert store[blob].data == clean
     assert remote_file(bare_remote, BRANCH, "automations.yaml") == clean
     assert (config_dir / "automations.yaml").read_text() == SECRET
+
+
+def test_pushes_record_remote_tracking_ref(
+    engine: SyncEngine, config_dir: Path, bare_remote: Path
+) -> None:
+    ref = b"refs/git_sync/remote/" + BRANCH.encode()
+    # Plain push: remote behind local.
+    (config_dir / "automations.yaml").write_text("- id: one\n")
+    result = engine.outgoing_sync()
+    assert result.pushed == result.committed
+    assert engine.repo.get_ref(ref) == result.pushed
+    # Clean-merge push: remote diverged.
+    make_remote_commit(bare_remote, BRANCH, {"packages/r.yaml": b"r: 1\n"})
+    (config_dir / "automations.yaml").write_text("- id: two\n")
+    result = engine.outgoing_sync()
+    assert result.pushed == remote_tip(bare_remote, BRANCH)
+    assert engine.repo.get_ref(ref) == result.pushed
