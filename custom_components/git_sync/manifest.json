@@ -1,0 +1,12 @@
+{
+  "domain": "git_sync",
+  "name": "Git Sync",
+  "codeowners": ["@eaugum"],
+  "config_flow": true,
+  "documentation": "https://github.com/eaugum/ha-git-sync",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/eaugum/ha-git-sync/issues",
+  "requirements": ["dulwich==1.2.22"],
+  "version": "0.1.0"
+}
