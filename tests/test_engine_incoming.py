@@ -104,7 +104,6 @@ def test_after_clean_merge_incoming_shows_remote_changes_only(
     (config_dir / "automations.yaml").write_text("- id: local\n")
     result = engine.outgoing_sync()
     assert result.pushed is not None
-    engine.fetch()
 
     inc = engine.incoming()
 
@@ -184,3 +183,48 @@ def test_release_notes_omit_empty_sections() -> None:
     )
 
     assert render_release_notes(inc) == "### Files\n- `a.yaml` (deleted, +0 −2)\n"
+
+
+def _gitlink_remote(bare_remote: Path, changes: list) -> None:
+    from dulwich.object_store import commit_tree_changes
+    from dulwich.repo import Repo
+
+    repo = Repo(str(bare_remote))
+    try:
+        ref = b"refs/heads/" + BRANCH.encode()
+        tip = repo.refs[ref]
+        commit = repo[tip]
+        commit.parents = [tip]
+        commit.tree = commit_tree_changes(repo.object_store, commit.tree, changes)
+        commit.message = b"gitlink"
+        repo.object_store.add_object(commit)
+        repo.refs[ref] = commit.id
+    finally:
+        repo.close()
+
+
+def test_gitlink_changes_are_not_applied(engine: SyncEngine, bare_remote: Path) -> None:
+    link = b"\x11" * 20
+    _gitlink_remote(bare_remote, [(b"packages/sub", 0o160000, link.hex().encode())])
+    engine.fetch()
+    inc = engine.incoming()
+    assert inc is not None
+    assert inc.files == ()
+    assert inc.not_applied == ("packages/sub",)
+
+
+def test_paths_under_gitlink_are_not_applied(
+    engine: SyncEngine, bare_remote: Path
+) -> None:
+    first = make_remote_commit(bare_remote, BRANCH, {"packages/sub/x.yaml": b"x\n"})
+    engine.fetch()
+    engine.repo.set_ref(b"refs/heads/" + BRANCH.encode(), first)
+    _gitlink_remote(bare_remote, [(b"packages/sub/x.yaml", None, None)])
+    _gitlink_remote(
+        bare_remote, [(b"packages/sub", 0o160000, (b"\x22" * 20).hex().encode())]
+    )
+    engine.fetch()
+    inc = engine.incoming()
+    assert inc is not None
+    assert inc.files == ()
+    assert inc.not_applied == ("packages/sub", "packages/sub/x.yaml")

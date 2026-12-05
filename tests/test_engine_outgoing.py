@@ -308,3 +308,20 @@ def test_file_rewritten_after_scan_commits_scanned_bytes(
     assert store[blob].data == clean
     assert remote_file(bare_remote, BRANCH, "automations.yaml") == clean
     assert (config_dir / "automations.yaml").read_text() == SECRET
+
+
+def test_pushes_record_remote_tracking_ref(
+    engine: SyncEngine, config_dir: Path, bare_remote: Path
+) -> None:
+    ref = b"refs/git_sync/remote/" + BRANCH.encode()
+    # Plain push: remote behind local.
+    (config_dir / "automations.yaml").write_text("- id: one\n")
+    result = engine.outgoing_sync()
+    assert result.pushed == result.committed
+    assert engine.repo.get_ref(ref) == result.pushed
+    # Clean-merge push: remote diverged.
+    make_remote_commit(bare_remote, BRANCH, {"packages/r.yaml": b"r: 1\n"})
+    (config_dir / "automations.yaml").write_text("- id: two\n")
+    result = engine.outgoing_sync()
+    assert result.pushed == remote_tip(bare_remote, BRANCH)
+    assert engine.repo.get_ref(ref) == result.pushed

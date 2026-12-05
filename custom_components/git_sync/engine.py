@@ -161,6 +161,10 @@ class SyncEngine:
         """Fetch the remote branch; return its tip, or None if it is absent."""
         return remote.fetch(self._repo, self.cfg.remote)
 
+    def _record_pushed(self, sha: bytes) -> None:
+        """The remote now provably equals `sha`; keep its tracking ref current."""
+        self._repo.set_ref(REMOTE_REF_PREFIX + self.cfg.remote.branch.encode(), sha)
+
     def snapshot(self) -> dict[str, tuple[int, int]]:
         """Return in-scope path -> (mtime_ns, size), for cheap change polling."""
         snap: dict[str, tuple[int, int]] = {}
@@ -221,6 +225,7 @@ class SyncEngine:
                     pass  # both sides empty: nothing to push
                 case Relation.REMOTE_MISSING | Relation.REMOTE_BEHIND:
                     remote.push(repo, cfg.remote, local)
+                    self._record_pushed(local)
                     result.pushed = local
                 case Relation.DIVERGED:
                     merged = merge(repo, local, tip)
@@ -231,6 +236,7 @@ class SyncEngine:
                             merged.tree, [local, tip], cfg.author, MERGE_MESSAGE
                         )
                         remote.push(repo, cfg.remote, sha)
+                        self._record_pushed(sha)
                         repo.set_ref(MERGED_REF, sha)
                         result.pushed = sha
                 case Relation.UNRELATED:
