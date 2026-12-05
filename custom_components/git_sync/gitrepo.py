@@ -129,6 +129,11 @@ class LocalRepo:
         repo.refs.set_symbolic_ref(b"HEAD", _HEADS + branch.encode())
         return cls(root, repo)
 
+    @property
+    def dulwich_repo(self) -> Repo:
+        """The underlying dulwich repository (for the remote module)."""
+        return self._repo
+
     # -- refs and branch state (never cached) ------------------------------
 
     def current_branch(self) -> str | None:
