@@ -7,7 +7,7 @@ from homeassistant.core import HomeAssistant
 
 from .coordinator import GitSyncConfigEntry, GitSyncCoordinator
 
-PLATFORMS: list[Platform] = []
+PLATFORMS: list[Platform] = [Platform.UPDATE]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: GitSyncConfigEntry) -> bool:

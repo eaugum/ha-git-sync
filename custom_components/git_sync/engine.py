@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import logging
 import os
 import stat
 from collections import Counter
@@ -33,6 +34,8 @@ from .merge import Choice, Conflict, Relation, merge, relation, resolve
 from .remote import RemoteConfig
 from .scope import Scope, is_denied
 from .secret_scan import SecretFinding, filter_allowed, scan_file
+
+_LOGGER = logging.getLogger(__name__)
 
 MERGED_REF = b"refs/git_sync/merged"
 PRE_ADOPT_REF = b"refs/git_sync/pre-adopt"
@@ -474,7 +477,11 @@ class SyncEngine:
             repo.update_ref(b"refs/heads/" + branch.encode(), inc.installed, inc.latest)
             lock.entries = self._index_for(inc.latest, scope)
             lock.commit()
-        backups.prune(root)
+        try:
+            backups.prune(root)
+        except (OSError, GitSyncError) as err:
+            # The install itself is complete; old backups are only kept longer.
+            _LOGGER.warning("Could not prune old install backups: %s", err)
         return InstallResult(inc.installed, inc.latest, tuple(sorted(changes)), backup)
 
     def _index_for(self, commit: bytes, scope: Scope) -> dict[bytes, IndexEntry]:

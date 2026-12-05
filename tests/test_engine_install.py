@@ -7,6 +7,7 @@ import os
 import stat
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from dulwich import porcelain
@@ -139,6 +140,20 @@ def test_install_prunes_backups(engine: SyncEngine, bare_remote: Path) -> None:
         make_remote_commit(bare_remote, BRANCH, {"automations.yaml": f"{i}\n".encode()})
         engine.install(NOW + timedelta(minutes=i))
     assert len(backups.list_names(engine.root)) == 10
+
+
+def test_install_survives_prune_failure(
+    engine: SyncEngine, bare_remote: Path, config_dir: Path, caplog
+) -> None:
+    tip = make_remote_commit(bare_remote, BRANCH, {"automations.yaml": b"x: 1\n"})
+
+    with patch.object(backups, "prune", side_effect=OSError("disk full")):
+        result = engine.install(NOW)
+
+    assert result.new == tip
+    assert engine.repo.head() == tip
+    assert (config_dir / "automations.yaml").read_bytes() == b"x: 1\n"
+    assert "Could not prune old install backups: disk full" in caplog.text
 
 
 def test_install_runs_outgoing_first(
