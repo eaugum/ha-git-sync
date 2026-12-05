@@ -524,8 +524,13 @@ class SyncEngine:
         return index_entry_from_stat(st, sha, mode)
 
     def restore_backup(self, name: str | None) -> list[str]:
-        """Restore a backup (the latest by default); return the changed paths."""
-        return backups.restore(self.root, name)
+        """Restore a backup (the latest by default); return the changed paths.
+
+        Holds the index lock while writing, and refuses the whole backup if
+        any of its paths is outside the sync scope.
+        """
+        with self._repo.lock():
+            return backups.restore(self.root, name, self._scope().matches)
 
     # -- first sync -----------------------------------------------------------
 

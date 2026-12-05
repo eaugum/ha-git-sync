@@ -159,11 +159,57 @@
     },
     "secret": {
       "title": "Git Sync: suspected secrets blocked a commit",
-      "description": "The secret scan found values that look like secrets in files about to be committed:\n\n{findings}\n\nNothing was committed or pushed. Move the values to `secrets.yaml` and reference them with `!secret`."
+      "description": "The secret scan found values that look like secrets in files about to be committed:\n\n{findings}\n\nNothing was committed or pushed. Move the values to `secrets.yaml` and reference them with `!secret`, or allow findings that are not secrets.",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Suspected secrets blocked a commit",
+            "description": "The secret scan found these values in files about to be committed:\n\n{findings}\n\nNothing was committed or pushed.",
+            "menu_options": {
+              "fixed": "I moved the value to secrets.yaml, check again",
+              "allow": "These are not secrets: allow them"
+            }
+          },
+          "fixed": {
+            "title": "Check again",
+            "description": "Move each value to `secrets.yaml` and reference it with `!secret`, save the files, then submit to scan and sync again.\n\nCurrent findings:\n\n{findings}"
+          },
+          "allow": {
+            "title": "Allow findings",
+            "description": "Choose the findings that are not secrets. They are committed and pushed as they are, and the same line in the same file is not reported again. If the line changes, it is scanned again.",
+            "data": {
+              "findings": "Findings to allow"
+            }
+          }
+        },
+        "error": {
+          "still_found": "The scan still finds suspected secrets, so nothing was committed. Fix the files listed above and submit again.",
+          "none_selected": "Choose at least one finding to allow."
+        },
+        "abort": {
+          "no_findings": "There are no suspected secrets blocking a commit any more.",
+          "not_loaded": "The Git Sync entry is not loaded. Reload it and try again."
+        }
+      }
     },
     "config_check_failed": {
       "title": "Git Sync: configuration check failed after install",
-      "description": "The configuration check found errors after Git Sync installed the remote changes:\n\n{errors}\n\nNothing was reloaded or restarted. Fix the files, or restore the previous version from the backup taken before the install."
+      "description": "The configuration check found errors after Git Sync installed the remote changes:\n\n{errors}\n\nNothing was reloaded or restarted. Fix the files, or restore the previous version from an install backup if one is available.",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Restore the previous version",
+            "description": "Backup {backup} holds these files as they were before an install:\n\n{files}\n\nRestoring writes them back to the configuration folder (files that did not exist are deleted). The restored files are Home Assistant changes: they are committed and pushed to the remote. Nothing is reloaded or restarted."
+          }
+        },
+        "error": {
+          "restore_failed": "Restoring the backup failed: {error}"
+        },
+        "abort": {
+          "no_backup": "There is no install backup to restore.",
+          "not_loaded": "The Git Sync entry is not loaded. Reload it and try again."
+        }
+      }
     }
   },
   "exceptions": {

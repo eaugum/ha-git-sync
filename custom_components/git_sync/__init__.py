@@ -13,6 +13,7 @@ PLATFORMS: list[Platform] = [Platform.UPDATE]
 async def async_setup_entry(hass: HomeAssistant, entry: GitSyncConfigEntry) -> bool:
     """Set up Git Sync from a config entry; never blocks on the network."""
     coordinator = GitSyncCoordinator(hass, entry)
+    await coordinator.async_load_allowlist()
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     coordinator.async_start()

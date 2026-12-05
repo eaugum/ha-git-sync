@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import cast
 
 import voluptuous as vol
@@ -12,16 +14,23 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.selector import (
+    SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
 )
 
+from . import backups
 from .const import DOMAIN
 from .coordinator import GitSyncCoordinator
 from .engine import REMOTE_REF_PREFIX, SyncEngine
 from .errors import GitSyncError, RemoteChanged
 from .merge import Choice, Conflict, conflict_diff
+from .secret_scan import SecretFinding
+
+MAX_FINDINGS_SHOWN = 20
+MAX_FILES_SHOWN = 50
+FINDINGS = "findings"
 
 CHOICE = "choice"
 _CHOICE_SCHEMA = vol.Schema(
@@ -43,9 +52,43 @@ async def async_create_fix_flow(
     data: dict[str, str | int | float | None] | None,
 ) -> RepairsFlow:
     """Create the fix flow for a Git Sync issue."""
-    if issue_id.startswith("conflict_") and data is not None:
-        return ConflictRepairFlow(str(data["entry_id"]))
+    if data is not None:
+        entry_id = str(data["entry_id"])
+        if issue_id.startswith("conflict_"):
+            return ConflictRepairFlow(entry_id)
+        if issue_id.startswith("secret_"):
+            return SecretRepairFlow(entry_id)
+        if issue_id.startswith("config_check_failed_"):
+            backup = data.get("backup")
+            return RestoreRepairFlow(entry_id, None if backup is None else str(backup))
     return ConfirmRepairFlow()
+
+
+def _loaded_coordinator(
+    hass: HomeAssistant, entry_id: str
+) -> GitSyncCoordinator | None:
+    entry = hass.config_entries.async_get_entry(entry_id)
+    if entry is None or entry.state is not ConfigEntryState.LOADED:
+        return None
+    return entry.runtime_data
+
+
+def _capped(lines: Sequence[str], limit: int) -> str:
+    """`lines` as a Markdown list of at most `limit` items."""
+    shown = [f"- {line}" for line in lines[:limit]]
+    if len(lines) > limit:
+        shown.append(f"- \u2026and {len(lines) - limit} more")
+    return "\n".join(shown)
+
+
+def finding_label(finding: SecretFinding) -> str:
+    """One finding as `path:line kind masked`."""
+    return f"{finding.path}:{finding.line} {finding.kind} {finding.masked}"
+
+
+def findings_text(findings: Sequence[SecretFinding]) -> str:
+    """The findings as a Markdown list (at most MAX_FINDINGS_SHOWN items)."""
+    return _capped([f"`{finding_label(f)}`" for f in findings], MAX_FINDINGS_SHOWN)
 
 
 @dataclass(frozen=True)
@@ -92,10 +135,7 @@ class ConflictRepairFlow(RepairsFlow):
         self._choices: dict[str, Choice] = {}
 
     def _coordinator(self) -> GitSyncCoordinator | None:
-        entry = self.hass.config_entries.async_get_entry(self._entry_id)
-        if entry is None or entry.state is not ConfigEntryState.LOADED:
-            return None
-        return entry.runtime_data
+        return _loaded_coordinator(self.hass, self._entry_id)
 
     async def async_step_init(
         self, user_input: dict[str, str] | None = None
@@ -171,3 +211,167 @@ class ConflictRepairFlow(RepairsFlow):
                 "resolve_failed", str(err) or type(err).__name__
             )
         return self.async_create_entry(data={})
+
+
+class SecretRepairFlow(RepairsFlow):
+    """Check again after the user fixed the files, or allow findings."""
+
+    def __init__(self, entry_id: str) -> None:
+        """Remember which entry's findings this flow handles."""
+        self._entry_id = entry_id
+        self._shown: tuple[SecretFinding, ...] = ()
+
+    def _coordinator(self) -> GitSyncCoordinator | None:
+        return _loaded_coordinator(self.hass, self._entry_id)
+
+    async def async_step_init(
+        self, user_input: dict[str, str] | None = None
+    ) -> RepairsFlowResult:
+        """List the findings and offer to check again or allow them."""
+        coordinator = self._coordinator()
+        if coordinator is None:
+            return self.async_abort(reason="not_loaded")
+        findings = coordinator.data.findings
+        if not findings:
+            ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
+            return self.async_abort(reason="no_findings")
+        return self.async_show_menu(
+            step_id="init",
+            menu_options=["fixed", "allow"],
+            description_placeholders={FINDINGS: findings_text(findings)},
+        )
+
+    async def async_step_fixed(
+        self, user_input: dict[str, str] | None = None
+    ) -> RepairsFlowResult:
+        """On submit, sync again; finish once no findings remain."""
+        coordinator = self._coordinator()
+        if coordinator is None:
+            return self.async_abort(reason="not_loaded")
+        error = None
+        if user_input is not None:
+            await coordinator.async_sync_now()
+            if not coordinator.data.findings:
+                return self.async_create_entry(data={})
+            error = "still_found"
+        return self.async_show_form(
+            step_id="fixed",
+            data_schema=vol.Schema({}),
+            errors={"base": error} if error else None,
+            description_placeholders={
+                FINDINGS: findings_text(coordinator.data.findings)
+            },
+        )
+
+    async def async_step_allow(
+        self, user_input: dict[str, list[str]] | None = None
+    ) -> RepairsFlowResult:
+        """Choose the findings to allow; allowing them syncs again.
+
+        The flow finishes once nothing is blocking any more; otherwise it
+        returns to the menu with the remaining findings.
+        """
+        coordinator = self._coordinator()
+        if coordinator is None:
+            return self.async_abort(reason="not_loaded")
+        error = None
+        if user_input is not None and self._shown:
+            chosen = [self._shown[int(i)] for i in user_input.get(FINDINGS, [])]
+            if chosen:
+                await coordinator.async_allow(chosen)
+                if coordinator.data.findings:
+                    # Finishing would delete the issue (the repairs manager
+                    # does so): show what is still blocking instead.
+                    return await self.async_step_init()
+                return self.async_create_entry(data={})
+            error = "none_selected"
+        self._shown = coordinator.data.findings
+        if not self._shown:
+            return self.async_abort(reason="no_findings")
+        options = [
+            SelectOptionDict(value=str(i), label=finding_label(f))
+            for i, f in enumerate(self._shown)
+        ]
+        return self.async_show_form(
+            step_id="allow",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(FINDINGS): SelectSelector(
+                        SelectSelectorConfig(
+                            options=options,
+                            multiple=True,
+                            mode=SelectSelectorMode.LIST,
+                        )
+                    )
+                }
+            ),
+            errors={"base": error} if error else None,
+        )
+
+
+def _load_backup(root: Path, preferred: str | None) -> tuple[str, str] | None:
+    """The backup to offer (`preferred` if it exists, else the latest) and
+    its files as Markdown; None if there is no backup (executor)."""
+    names = backups.list_names(root)
+    if not names:
+        return None
+    name = preferred if preferred in names else names[0]
+    files = [
+        f"`{path}`" if existed else f"`{path}` (did not exist; will be deleted)"
+        for path, existed in backups.manifest_files(root, name)
+    ]
+    return name, _capped(files, MAX_FILES_SHOWN)
+
+
+class RestoreRepairFlow(RepairsFlow):
+    """Restore the files a failed install changed, then push them."""
+
+    def __init__(self, entry_id: str, backup: str | None) -> None:
+        """Remember the entry and the backup the install took (if any)."""
+        self._entry_id = entry_id
+        self._preferred = backup
+        self._name: str | None = None
+        self._files = ""
+
+    def _coordinator(self) -> GitSyncCoordinator | None:
+        return _loaded_coordinator(self.hass, self._entry_id)
+
+    async def async_step_init(
+        self, user_input: dict[str, str] | None = None
+    ) -> RepairsFlowResult:
+        """Show the backup and its files; on submit, restore and push it."""
+        coordinator = self._coordinator()
+        if coordinator is None:
+            return self.async_abort(reason="not_loaded")
+        # The flow manager passes {"issue_id": ...} on the first call, so the
+        # form counts as submitted only once a backup has been shown.
+        if user_input is not None and self._name is not None:
+            try:
+                await coordinator.async_restore_backup(self._name)
+            except (GitSyncError, TimeoutError) as err:
+                return self._form("restore_failed", str(err) or type(err).__name__)
+            ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
+            return self.async_create_entry(data={})
+        try:
+            loaded = await self.hass.async_add_executor_job(
+                _load_backup, coordinator.engine.root, self._preferred
+            )
+        except GitSyncError:
+            loaded = None
+        if loaded is None:
+            return self.async_abort(reason="no_backup")
+        self._name, self._files = loaded
+        return self._form()
+
+    def _form(self, error: str | None = None, detail: str = "") -> RepairsFlowResult:
+        assert self._name is not None
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema({}),
+            errors={"base": error} if error else None,
+            description_placeholders={
+                "backup": self._name,
+                "files": self._files,
+                "error": detail,
+            },
+        )

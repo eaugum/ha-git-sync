@@ -18,7 +18,12 @@ from gitutil import BRANCH, make_remote_commit, remote_file, remote_tip
 from custom_components.git_sync import backups
 from custom_components.git_sync.const import DEFAULT_INCLUDE
 from custom_components.git_sync.engine import InstallResult, OutgoingResult, SyncEngine
-from custom_components.git_sync.errors import ConflictsOpen, GitSyncError, SecretsFound
+from custom_components.git_sync.errors import (
+    ConflictsOpen,
+    GitSyncError,
+    LockHeld,
+    SecretsFound,
+)
 from custom_components.git_sync.scope import Scope
 
 NOW = datetime(2026, 12, 5, 13, 14, 15, tzinfo=UTC)
@@ -373,3 +378,38 @@ def test_install_refuses_to_overwrite_late_local_edit(
 
     assert (config_dir / "automations.yaml").read_bytes() == b"- id: late\n"
     assert backups.list_names(config_dir) == []
+
+
+def test_restore_refuses_out_of_scope_path(
+    engine: SyncEngine, config_dir: Path
+) -> None:
+    (config_dir / "notes.txt").write_bytes(b"current\n")
+    (config_dir / "automations.yaml").write_bytes(b"- id: new\n")
+    name = backups.create(
+        config_dir, ["automations.yaml", "notes.txt"], "a" * 40, "b" * 40, NOW
+    )
+    (config_dir / "notes.txt").write_bytes(b"changed\n")
+    (config_dir / "automations.yaml").write_bytes(b"- id: newer\n")
+
+    with pytest.raises(GitSyncError, match="outside the sync scope"):
+        engine.restore_backup(name)
+
+    # Validated before any write: the in-scope file is untouched as well.
+    assert (config_dir / "automations.yaml").read_bytes() == b"- id: newer\n"
+    assert (config_dir / "notes.txt").read_bytes() == b"changed\n"
+
+
+def test_restore_takes_the_index_lock(engine: SyncEngine, config_dir: Path) -> None:
+    name = backups.create(config_dir, ["automations.yaml"], "a" * 40, "b" * 40, NOW)
+    (config_dir / "automations.yaml").write_bytes(b"- id: changed\n")
+    lock = config_dir / ".git" / "index.lock"
+    lock.write_bytes(b"")
+
+    with pytest.raises(LockHeld):
+        engine.restore_backup(name)
+    assert (config_dir / "automations.yaml").read_bytes() == b"- id: changed\n"
+
+    lock.unlink()
+    assert engine.restore_backup(name) == ["automations.yaml"]
+    assert (config_dir / "automations.yaml").read_bytes() == b"[]\n"
+    assert not lock.exists()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -17,6 +17,7 @@ from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers import check_config
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 from homeassistant.util import slugify
@@ -71,6 +72,7 @@ from .update import reload_hints
 
 _LOGGER = logging.getLogger(__name__)
 _STILL_RUNNING = "the previous operation is still running"
+ALLOWLIST_STORE_VERSION = 1
 
 type GitSyncConfigEntry = ConfigEntry[GitSyncCoordinator]
 
@@ -210,12 +212,43 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         self._push_error: str | None = None
         self._auth_failures = 0
         self._orphan: asyncio.Future[Any] | None = None
+        self._allowlist_store: Store[dict[str, list[list[str]]]] = Store(
+            hass, ALLOWLIST_STORE_VERSION, f"git_sync.allowlist.{entry.entry_id}"
+        )
         self.data = GitSyncData(status=Status.IN_SYNC)
 
     @property
     def engine(self) -> SyncEngine:
         """The sync engine (call it only from the executor)."""
         return self._engine
+
+    # -- secret allow list ----------------------------------------------------
+
+    async def async_load_allowlist(self) -> None:
+        """Load the stored allow list into the engine configuration."""
+        stored = await self._allowlist_store.async_load() or {}
+        entries = stored.get("entries", [])
+        self._set_allowlist(
+            (str(e[0]), str(e[1]))
+            for e in entries
+            if isinstance(e, list) and len(e) == 2
+        )
+
+    async def async_allow(self, findings: Iterable[SecretFinding]) -> None:
+        """Allow these findings from now on, then run the outgoing sync again."""
+        allowlist = self._engine.cfg.allowlist | {
+            (f.path, f.line_hash) for f in findings
+        }
+        await self._allowlist_store.async_save(
+            {"entries": [list(pair) for pair in sorted(allowlist)]}
+        )
+        self._set_allowlist(allowlist)
+        await self.async_sync_now()
+
+    def _set_allowlist(self, allowlist: Iterable[tuple[str, str]]) -> None:
+        # SyncConfig is frozen: the engine gets a new one. An engine call
+        # running now reads either the old or the new configuration.
+        self._engine.cfg = replace(self._engine.cfg, allowlist=frozenset(allowlist))
 
     # -- lifecycle ------------------------------------------------------------
 
@@ -444,13 +477,19 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         return OutgoingResult(pushed=sha, files=files)
 
     async def async_restore_backup(self, name: str | None) -> list[str]:
-        """Restore a backup (the latest by default), then refresh."""
-        return await self._async_run(
+        """Restore a backup (the latest by default), then sync it.
+
+        The restored files are Home Assistant changes: they are committed and
+        pushed by the outgoing sync that follows.
+        """
+        changed: list[str] = await self._async_run(
             self._engine.restore_backup,
             name,
             on_success=self._local_op_done,
             reraise=True,
         )
+        await self.async_sync_now()
+        return changed
 
     async def _async_run(
         self,
