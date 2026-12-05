@@ -9,6 +9,14 @@ from dulwich.object_store import commit_tree_changes, tree_lookup_path
 from dulwich.objects import Blob, Commit, Tree
 from dulwich.repo import Repo
 
+from custom_components.git_sync.const import DEFAULT_INCLUDE
+from custom_components.git_sync.engine import SyncConfig
+from custom_components.git_sync.gitrepo import LocalRepo
+from custom_components.git_sync.remote import RemoteConfig, push
+from custom_components.git_sync.scope import Scope
+
+BRANCH = "main"
+AUTHOR = "Test User <test@example.com>"
 _AUTHOR = b"Remote User <remote@example.com>"
 
 
@@ -88,3 +96,24 @@ def remote_file(bare: Path, branch: str, path: str) -> bytes | None:
         return repo[sha].data
     finally:
         repo.close()
+
+
+def engine_cfg(bare: Path, **kwargs) -> SyncConfig:
+    """A SyncConfig pointing at the bare repo `bare`."""
+    return SyncConfig(
+        remote=RemoteConfig(url=str(bare), branch=BRANCH, username=None, token=None),
+        include=tuple(DEFAULT_INCLUDE),
+        exclude=(),
+        author_name="Test User",
+        author_email="test@example.com",
+        **kwargs,
+    )
+
+
+def seed_repo(config_dir: Path, bare_remote: Path) -> None:
+    """Commit the initial in-scope state and push it to the remote."""
+    repo = LocalRepo.init(config_dir, BRANCH)
+    scope = Scope.for_repo(config_dir, DEFAULT_INCLUDE, ())
+    with repo.lock() as lock:
+        repo.commit_worktree(scope, repo.status(scope), AUTHOR, lock)
+    push(repo, engine_cfg(bare_remote).remote, repo.head())

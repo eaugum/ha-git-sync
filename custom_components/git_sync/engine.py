@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import difflib
 import os
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
+
+from dulwich.object_store import iter_tree_contents
+from dulwich.walk import Walker
 
 from . import remote
 from .errors import PushRejected
@@ -15,6 +21,9 @@ from .scope import Scope
 from .secret_scan import SecretFinding, filter_allowed, scan_file
 
 MERGED_REF = b"refs/git_sync/merged"
+REMOTE_REF_PREFIX = b"refs/git_sync/remote/"
+MAX_INCOMING_COMMITS = 50
+_GITLINK = 0o160000
 MERGE_MESSAGE = "Merge remote changes into Home Assistant"
 
 
@@ -47,6 +56,88 @@ class OutgoingResult:
     conflicts: tuple[Conflict, ...] = ()
     findings: tuple[SecretFinding, ...] = ()
     denied_tracked: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class IncomingCommit:
+    """One remote commit that HA has not installed yet."""
+
+    sha: str
+    author: str
+    date: datetime
+    message: str
+
+
+@dataclass(frozen=True)
+class FileChange:
+    """One in-scope file that differs between HEAD and the remote tip.
+
+    The line counts are None for binary (non-UTF-8) content.
+    """
+
+    path: str
+    change: Literal["added", "modified", "deleted"]
+    added_lines: int | None
+    removed_lines: int | None
+
+
+@dataclass(frozen=True)
+class Incoming:
+    """What installing the remote tip would change."""
+
+    installed: bytes
+    latest: bytes
+    commits: tuple[IncomingCommit, ...]
+    files: tuple[FileChange, ...]
+    not_applied: tuple[str, ...]
+
+
+def _decode(data: bytes) -> str | None:
+    if b"\x00" in data:
+        return None
+    try:
+        return data.decode()
+    except UnicodeDecodeError:
+        return None
+
+
+def _line_counts(old: bytes, new: bytes) -> tuple[int | None, int | None]:
+    old_text, new_text = _decode(old), _decode(new)
+    if old_text is None or new_text is None:
+        return None, None
+    added = removed = 0
+    for line in difflib.ndiff(old_text.splitlines(), new_text.splitlines()):
+        if line.startswith("+ "):
+            added += 1
+        elif line.startswith("- "):
+            removed += 1
+    return added, removed
+
+
+def render_release_notes(inc: Incoming) -> str:
+    """Render an incoming summary as Markdown release notes."""
+    sections: list[str] = []
+    if inc.commits:
+        lines = ["### Commits"]
+        lines += [
+            f"- `{c.sha[:7]}` {c.message} \u2014 {c.author}, {c.date:%Y-%m-%d}"
+            for c in inc.commits
+        ]
+        sections.append("\n".join(lines))
+    if inc.files:
+        lines = ["### Files"]
+        for f in inc.files:
+            if f.added_lines is None or f.removed_lines is None:
+                detail = "binary"
+            else:
+                detail = f"+{f.added_lines} \u2212{f.removed_lines}"
+            lines.append(f"- `{f.path}` ({f.change}, {detail})")
+        sections.append("\n".join(lines))
+    if inc.not_applied:
+        lines = ["### Will not be applied (outside sync scope)"]
+        lines += [f"- `{p}`" for p in inc.not_applied]
+        sections.append("\n".join(lines))
+    return "\n\n".join(sections) + "\n" if sections else ""
 
 
 class SyncEngine:
@@ -145,3 +236,68 @@ class SyncEngine:
                 case Relation.UNRELATED:
                     raise PushRejected("remote history is unrelated")
             return result
+
+    def _entries(self, commit: bytes) -> dict[str, tuple[int, bytes]]:
+        store = self._repo.dulwich_repo.object_store
+        return {
+            e.path.decode(): (e.mode, e.sha)
+            for e in iter_tree_contents(store, store[commit].tree)
+        }
+
+    def incoming(self) -> Incoming | None:
+        """Summarise what the fetched remote tip would change; no network."""
+        repo = self._repo
+        head = repo.head()
+        tip = repo.get_ref(REMOTE_REF_PREFIX + self.cfg.remote.branch.encode())
+        if head is None or tip is None:
+            return None
+        if relation(repo, head, tip) is not Relation.LOCAL_BEHIND:
+            return None
+        dul = repo.dulwich_repo
+        store = dul.object_store
+        scope = self._scope()
+        old, new = self._entries(head), self._entries(tip)
+        gitlinks = {
+            path
+            for entries in (old, new)
+            for path, (mode, _) in entries.items()
+            if mode == _GITLINK
+        }
+        files: list[FileChange] = []
+        not_applied: list[str] = []
+        for path in sorted(old.keys() | new.keys()):
+            before, after = old.get(path), new.get(path)
+            if before == after:
+                continue
+            under_link = any(path.startswith(g + "/") for g in gitlinks)
+            is_link = _GITLINK in (before[0] if before else 0, after[0] if after else 0)
+            if under_link or is_link or not scope.matches(path):
+                not_applied.append(path)
+                continue
+            old_data = store[before[1]].data if before else b""
+            new_data = store[after[1]].data if after else b""
+            added, removed = _line_counts(old_data, new_data)
+            change = (
+                "added"
+                if before is None
+                else "deleted"
+                if after is None
+                else "modified"
+            )
+            files.append(FileChange(path, change, added, removed))
+        walker = Walker(store, include=[tip], exclude=[head])
+        commits = []
+        for entry in walker:
+            c = entry.commit
+            tz = timezone(timedelta(seconds=c.author_timezone))
+            commits.append(
+                IncomingCommit(
+                    sha=c.id.decode(),
+                    author=c.author.split(b" <")[0].decode(errors="replace"),
+                    date=datetime.fromtimestamp(c.author_time, tz),
+                    message=c.message.decode(errors="replace").split("\n", 1)[0],
+                )
+            )
+            if len(commits) == MAX_INCOMING_COMMITS:
+                break
+        return Incoming(head, tip, tuple(commits), tuple(files), tuple(not_applied))

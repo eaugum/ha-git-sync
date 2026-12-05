@@ -38,3 +38,24 @@ def config_dir(tmp_path: Path) -> Path:
     (root / ".storage" / "core.config").write_text("{}\n")
     (root / "home-assistant_v2.db").write_bytes(b"\x00sqlite")
     return root
+
+
+@pytest.fixture
+def engine_factory(config_dir: Path, bare_remote: Path):
+    """Build an engine on a seeded config dir; kwargs go to SyncConfig."""
+    from gitutil import engine_cfg, seed_repo
+
+    from custom_components.git_sync.engine import SyncEngine
+
+    seed_repo(config_dir, bare_remote)
+
+    def factory(**kwargs) -> SyncEngine:
+        return SyncEngine(config_dir, engine_cfg(bare_remote, **kwargs))
+
+    return factory
+
+
+@pytest.fixture
+def engine(engine_factory):
+    """An engine on a config dir whose initial state is already pushed."""
+    return engine_factory()

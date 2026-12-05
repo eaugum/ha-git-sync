@@ -1,0 +1,186 @@
+"""Tests for the engine's incoming-changes summary."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+
+from gitutil import BRANCH, make_remote_commit
+
+from custom_components.git_sync.const import DEFAULT_INCLUDE
+from custom_components.git_sync.engine import (
+    FileChange,
+    Incoming,
+    IncomingCommit,
+    SyncEngine,
+    render_release_notes,
+)
+from custom_components.git_sync.scope import Scope
+
+
+def test_no_incoming_when_in_sync(engine: SyncEngine) -> None:
+    assert engine.incoming() is None  # nothing fetched yet
+    engine.fetch()
+    assert engine.incoming() is None
+
+
+def test_incoming_lists_commits_and_files(
+    engine: SyncEngine, bare_remote: Path
+) -> None:
+    installed = engine.repo.head()
+    make_remote_commit(
+        bare_remote,
+        BRANCH,
+        {"automations.yaml": b"- id: one\n", "packages/new.yaml": b"a: 1\nb: 2\n"},
+        message="Add automation\n\nbody text",
+    )
+    latest = make_remote_commit(
+        bare_remote, BRANCH, {"configuration.yaml": None}, message="Drop config"
+    )
+    engine.fetch()
+
+    inc = engine.incoming()
+
+    assert inc is not None
+    assert inc.installed == installed
+    assert inc.latest == latest
+    assert [(c.message, c.author) for c in inc.commits] == [
+        ("Drop config", "Remote User"),
+        ("Add automation", "Remote User"),
+    ]
+    assert inc.commits[0].sha == latest.decode()
+    assert inc.commits[0].date.tzinfo is not None
+    assert {f.path: f for f in inc.files} == {
+        "automations.yaml": FileChange("automations.yaml", "modified", 1, 1),
+        "configuration.yaml": FileChange("configuration.yaml", "deleted", 0, 2),
+        "packages/new.yaml": FileChange("packages/new.yaml", "added", 2, 0),
+    }
+    assert [f.path for f in inc.files] == sorted(f.path for f in inc.files)
+    assert inc.not_applied == ()
+
+
+def test_incoming_marks_binary_files(engine: SyncEngine, bare_remote: Path) -> None:
+    make_remote_commit(
+        bare_remote,
+        BRANCH,
+        {"packages/a.bin": b"\x00\x01", "packages/b.txt": b"\xff\xfe"},
+    )
+    engine.fetch()
+
+    inc = engine.incoming()
+
+    assert inc is not None
+    assert inc.files == (
+        FileChange("packages/a.bin", "added", None, None),
+        FileChange("packages/b.txt", "added", None, None),
+    )
+
+
+def test_out_of_scope_listed_as_not_applied(
+    engine: SyncEngine, bare_remote: Path
+) -> None:
+    make_remote_commit(
+        bare_remote,
+        BRANCH,
+        {
+            "packages/r.yaml": b"r: 1\n",
+            "secrets.yaml": b"wifi: x\n",
+            "www/x.js": b"1\n",
+        },
+    )
+    engine.fetch()
+
+    inc = engine.incoming()
+
+    assert inc is not None
+    assert [f.path for f in inc.files] == ["packages/r.yaml"]
+    assert inc.not_applied == ("secrets.yaml", "www/x.js")
+
+
+def test_after_clean_merge_incoming_shows_remote_changes_only(
+    engine: SyncEngine, config_dir: Path, bare_remote: Path
+) -> None:
+    make_remote_commit(bare_remote, BRANCH, {"packages/r.yaml": b"r: 1\n"})
+    (config_dir / "automations.yaml").write_text("- id: local\n")
+    result = engine.outgoing_sync()
+    assert result.pushed is not None
+    engine.fetch()
+
+    inc = engine.incoming()
+
+    assert inc is not None
+    assert inc.latest == result.pushed
+    assert [f.path for f in inc.files] == ["packages/r.yaml"]
+    assert len(inc.commits) == 2  # remote commit + merge commit
+
+
+def test_commits_capped_at_50(engine: SyncEngine, bare_remote: Path) -> None:
+    for i in range(55):
+        make_remote_commit(bare_remote, BRANCH, {"packages/r.yaml": f"{i}\n".encode()})
+    engine.fetch()
+
+    inc = engine.incoming()
+
+    assert inc is not None
+    assert len(inc.commits) == 50
+    assert inc.commits[0].sha == inc.latest.decode()
+
+
+def test_none_when_local_ahead(
+    engine: SyncEngine, config_dir: Path, bare_remote: Path
+) -> None:
+    engine.fetch()
+    (config_dir / "automations.yaml").write_text("- id: local\n")
+    scope = Scope.for_repo(config_dir, DEFAULT_INCLUDE, ())
+    with engine.repo.lock() as lock:
+        engine.repo.commit_worktree(scope, engine.repo.status(scope), "A <a@b.c>", lock)
+
+    assert engine.incoming() is None
+
+
+def test_release_notes_render() -> None:
+    inc = Incoming(
+        installed=b"1" * 40,
+        latest=b"2" * 40,
+        commits=(
+            IncomingCommit(
+                "abcdef1234567890" * 2 + "abcdef12",
+                "Remote User",
+                datetime(2026, 12, 4, 10, 30, tzinfo=UTC),
+                "Add automation",
+            ),
+            IncomingCommit(
+                "1234567" + "0" * 33,
+                "Ann",
+                datetime(2026, 12, 3, 9, 0, tzinfo=UTC),
+                "Tweak",
+            ),
+        ),
+        files=(
+            FileChange("automations.yaml", "modified", 3, 1),
+            FileChange("img/a.png", "added", None, None),
+        ),
+        not_applied=("secrets.yaml", "www/x.js"),
+    )
+
+    assert render_release_notes(inc) == (
+        "### Commits\n"
+        "- `abcdef1` Add automation — Remote User, 2026-12-04\n"
+        "- `1234567` Tweak — Ann, 2026-12-03\n"
+        "\n"
+        "### Files\n"
+        "- `automations.yaml` (modified, +3 −1)\n"
+        "- `img/a.png` (added, binary)\n"
+        "\n"
+        "### Will not be applied (outside sync scope)\n"
+        "- `secrets.yaml`\n"
+        "- `www/x.js`\n"
+    )
+
+
+def test_release_notes_omit_empty_sections() -> None:
+    inc = Incoming(
+        b"1" * 40, b"2" * 40, (), (FileChange("a.yaml", "deleted", 0, 2),), ()
+    )
+
+    assert render_release_notes(inc) == "### Files\n- `a.yaml` (deleted, +0 −2)\n"
