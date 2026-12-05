@@ -147,12 +147,15 @@ class GitSyncUpdate(CoordinatorEntity["GitSyncCoordinator"], UpdateEntity):
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="secret_blocked"
             ) from err
-        except (GitSyncError, TimeoutError) as err:
-            message = str(err) or type(err).__name__
-            if isinstance(err, TimeoutError):
-                message = "the operation timed out"
+        except TimeoutError as err:
+            # The install keeps running in the executor and is reported
+            # (notification and event) when it finishes.
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="install_still_running"
+            ) from err
+        except GitSyncError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="install_failed",
-                translation_placeholders={"error": message},
+                translation_placeholders={"error": str(err) or type(err).__name__},
             ) from err

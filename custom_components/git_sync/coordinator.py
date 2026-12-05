@@ -113,8 +113,13 @@ def _hex(sha: bytes | None) -> str | None:
     return None if sha is None else sha.decode()
 
 
-def install_message(result: InstallResult, check_errors: list[str]) -> str:
-    """The Markdown body of the post-install notification."""
+def install_message(
+    result: InstallResult, check_errors: list[str], check_failure: str | None = None
+) -> str:
+    """The Markdown body of the post-install notification.
+
+    `check_failure` is set when the configuration check could not run.
+    """
     old, new = result.old.decode()[:7], result.new.decode()[:7]
     parts = [f"Installed {old} \u2192 {new}."]
     if result.files:
@@ -123,7 +128,9 @@ def install_message(result: InstallResult, check_errors: list[str]) -> str:
         )
     else:
         parts.append("No files in the sync scope changed.")
-    if check_errors:
+    if check_failure is not None:
+        parts.append(f"Configuration check: could not run ({check_failure})")
+    elif check_errors:
         parts.append(
             "Configuration check: failed\n"
             + "\n".join(f"- {error}" for error in check_errors)
@@ -342,22 +349,43 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
     async def async_install(self) -> InstallResult:
         """Install the remote tip into the working tree, then report on it.
 
-        After the files are written: check the configuration, notify the user
-        (with what to reload), raise an issue if the check failed, fire
-        `git_sync_installed` and refresh. Nothing is reloaded or restarted.
+        If the install outlives the timeout it keeps running in the executor;
+        it is then reported when it finishes (see `_install_late`).
         """
         result: InstallResult = await self._async_run(
             self._engine.install,
             dt_util.utcnow(),
             on_success=self._network_op_done,
+            late=self._install_late,
             reraise=True,
         )
-        checked = await check_config.async_check_ha_config_file(self.hass)
-        errors = [error.message for error in checked.errors]
+        await self._async_report_install(result)
+        return result
+
+    @callback
+    def _install_late(self, result: InstallResult) -> None:
+        """An install that timed out finished after all: report it now."""
+        self._network_op_done(result)
+        self._background(self._async_report_install(result), "install report")
+
+    async def _async_report_install(self, result: InstallResult) -> None:
+        """Check the configuration, notify, raise or clear the issue, fire the event.
+
+        Nothing is reloaded or restarted.
+        """
+        errors: list[str] = []
+        check_failure: str | None = None
+        try:
+            checked = await check_config.async_check_ha_config_file(self.hass)
+        except Exception as err:
+            _LOGGER.exception("Configuration check failed to run after install")
+            check_failure = str(err) or type(err).__name__
+        else:
+            errors = [error.message for error in checked.errors]
         entry_id = self.config_entry.entry_id
         persistent_notification.async_create(
             self.hass,
-            install_message(result, errors),
+            install_message(result, errors, check_failure),
             title="Git Sync: changes installed",
             notification_id=f"git_sync_install_{entry_id}",
         )
@@ -374,7 +402,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
                 },
                 data={"entry_id": entry_id, "backup": result.backup},
             )
-        else:
+        elif check_failure is None:
             self._delete_issue("config_check_failed")
         self.hass.bus.async_fire(
             EVENT_INSTALLED,
@@ -386,7 +414,6 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
             },
         )
         await self.async_refresh()
-        return result
 
     async def async_resolve(self, choices: Mapping[str, Choice]) -> bytes:
         """Merge with the chosen sides and push the merge, then refresh."""
@@ -411,10 +438,14 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         func: Callable[..., Any],
         *args: Any,
         on_success: Callable[[Any], None],
+        late: Callable[[Any], None] | None = None,
         pushing: bool = False,
         reraise: bool = False,
     ) -> Any:
         """Run one engine call under the lock and timeout, then refresh.
+
+        `late` handles the result of a call that finishes after timing out
+        (default: `on_success`).
 
         While a timed-out call is still running in the executor, nothing else
         touches the engine: the call is skipped (an outgoing sync is retried on
@@ -433,7 +464,9 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
                 self.data = replace(before, status=Status.PUSHING)
                 self.async_update_listeners()
             try:
-                result = await self._async_engine_call(func, *args, late=on_success)
+                result = await self._async_engine_call(
+                    func, *args, late=late or on_success
+                )
             except LockHeld:
                 _LOGGER.debug("Repository is locked; skipping this cycle")
                 if pushing:

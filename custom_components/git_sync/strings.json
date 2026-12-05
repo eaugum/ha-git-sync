@@ -153,6 +153,9 @@
     },
     "install_failed": {
       "message": "Install failed: {error}"
+    },
+    "install_still_running": {
+      "message": "The install is taking longer than expected and is still running in the background. A notification follows when it finishes."
     }
   }
 }

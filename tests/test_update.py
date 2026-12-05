@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,6 +21,7 @@ from pytest_homeassistant_custom_component.common import (
 
 from custom_components.git_sync.const import DOMAIN, Status
 from custom_components.git_sync.coordinator import GitSyncData
+from custom_components.git_sync.engine import SyncEngine
 from custom_components.git_sync.errors import GitSyncError
 from custom_components.git_sync.update import reload_hints
 
@@ -325,3 +327,62 @@ async def test_install_other_error_raises_install_failed(
 )
 def test_reload_hints(files: list[str], hints: list[str]) -> None:
     assert reload_hints(files) == hints
+
+
+async def test_install_finishing_after_timeout_is_reported(
+    hass, setup_entry, config_dir: Path, bare_remote: Path
+) -> None:
+    entry = await setup_entry()
+    calls = mock_reload_services(hass)
+    events = async_capture_events(hass, "git_sync_installed")
+    tip = await incoming(entry, bare_remote, {"automations.yaml": REMOTE_AUTOMATIONS})
+    release = threading.Event()
+    original = SyncEngine.install
+
+    def slow_install(self, now):
+        assert release.wait(10)
+        return original(self, now)
+
+    with (
+        patch("custom_components.git_sync.coordinator.CYCLE_TIMEOUT", 0.05),
+        patch.object(SyncEngine, "install", slow_install),
+    ):
+        with pytest.raises(HomeAssistantError) as err:
+            await install(hass)
+        assert err.value.translation_key == "install_still_running"
+        assert "notification" in str(err.value)
+        assert notification(hass, entry) is None
+        assert events == []
+
+        release.set()
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert (config_dir / "automations.yaml").read_bytes() == REMOTE_AUTOMATIONS
+    assert len(events) == 1
+    assert events[0].data["new_sha"] == tip.decode()
+    found = notification(hass, entry)
+    assert found is not None
+    assert "Configuration check: passed" in found["message"]
+    assert all(c == [] for c in calls)
+    assert entry.runtime_data.data.head == tip.decode()
+    assert hass.states.get(ENTITY_ID).state == "off"
+
+
+async def test_config_check_crash_still_reported(
+    hass, setup_entry, bare_remote: Path, caplog
+) -> None:
+    entry = await setup_entry()
+    events = async_capture_events(hass, "git_sync_installed")
+    await incoming(entry, bare_remote, {"automations.yaml": REMOTE_AUTOMATIONS})
+
+    with patch(
+        "homeassistant.helpers.check_config.async_check_ha_config_file",
+        side_effect=RuntimeError("loader exploded"),
+    ):
+        await install(hass)
+
+    message = notification(hass, entry)["message"]
+    assert "Configuration check: could not run (loader exploded)" in message
+    assert len(events) == 1
+    assert config_issue(hass, entry) is None
+    assert "Configuration check failed to run" in caplog.text
