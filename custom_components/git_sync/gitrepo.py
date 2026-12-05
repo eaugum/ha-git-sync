@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,11 +12,12 @@ from pathlib import Path
 from dulwich.index import (
     ConflictedIndexEntry,
     IndexEntry,
+    index_entry_from_stat,
     read_index_dict,
     write_index_dict,
 )
-from dulwich.object_store import iter_tree_contents
-from dulwich.objects import Blob
+from dulwich.object_store import commit_tree_changes, iter_tree_contents
+from dulwich.objects import Blob, Commit, Tree
 from dulwich.repo import Repo
 
 from .errors import BranchMismatch, LockHeld
@@ -268,3 +269,116 @@ class LocalRepo:
             tuple(sorted(deleted)),
             denied,
         )
+
+    # -- commits ------------------------------------------------------------
+
+    def write_tree_commit(
+        self,
+        tree: bytes,
+        parents: Sequence[bytes],
+        author: str,
+        message: str,
+    ) -> bytes:
+        """Write a commit object for `tree`; never moves a ref."""
+        commit = Commit()
+        commit.tree = tree
+        commit.parents = list(parents)
+        commit.author = commit.committer = author.encode()
+        commit.author_time = commit.commit_time = int(time.time())
+        commit.author_timezone = commit.commit_timezone = 0
+        commit.encoding = b"UTF-8"
+        commit.message = message.encode()
+        self._repo.object_store.add_object(commit)
+        return commit.id
+
+    def write_commit(
+        self,
+        parent_tree_commit: bytes | None,
+        changes: Mapping[str, bytes | None],
+        parents: Sequence[bytes],
+        author: str,
+        message: str,
+    ) -> bytes:
+        """Apply `changes` (None deletes) to a commit's tree and commit it.
+
+        Entries not named in `changes` (out-of-scope files, gitlinks) are kept
+        as they are. Existing file modes are preserved.
+        """
+        store = self._repo.object_store
+        if parent_tree_commit is None:
+            base = Tree()
+            store.add_object(base)
+            base_id = base.id
+        else:
+            base_id = store[parent_tree_commit].tree
+        modes = {p: v[0] for p, v in self.tree_files(parent_tree_commit, None).items()}
+        tree_changes: list[tuple[bytes, int | None, bytes | None]] = []
+        for path, data in changes.items():
+            if data is None:
+                tree_changes.append((path.encode(), None, None))
+                continue
+            blob = Blob.from_string(data)
+            store.add_object(blob)
+            tree_changes.append((path.encode(), modes.get(path, 0o100644), blob.id))
+        tree = commit_tree_changes(store, base_id, tree_changes)
+        return self.write_tree_commit(tree, parents, author, message)
+
+    def commit_worktree(
+        self,
+        scope: Scope,
+        status: WorktreeStatus,
+        author: str,
+        lock: IndexLock,
+    ) -> bytes | None:
+        """Commit in-scope changes and drop denied tracked paths.
+
+        Moves the current branch, refreshes `lock.entries` for the committed
+        paths and writes the index. Returns None if there is nothing to commit.
+        """
+        parent = self.head()
+        tracked = self.tree_files(parent, None)
+        gitlinks = self._tree_entries(parent)[1]
+
+        def eligible(rel: str) -> bool:
+            return not self._under(rel, gitlinks) and scope.matches(rel)
+
+        changes: dict[str, bytes | None] = {}
+        stats: dict[str, os.stat_result] = {}
+        letters: dict[str, str] = {}
+        for rel in filter(eligible, status.added + status.modified):
+            try:
+                # stat first: a write between stat and read then mismatches
+                stats[rel] = os.lstat(self.root / rel)
+                changes[rel] = (self.root / rel).read_bytes()
+            except FileNotFoundError:
+                stats.pop(rel, None)
+                if rel in tracked:
+                    changes[rel] = None
+                    letters[rel] = "D"
+                continue
+            letters[rel] = "A" if rel in status.added else "M"
+        for rel in (*filter(eligible, status.deleted), *status.denied_tracked):
+            changes[rel] = None
+            letters[rel] = "D"
+        if not changes:
+            return None
+        branch = self.current_branch()
+        if branch is None:
+            raise BranchMismatch("cannot commit on a detached HEAD")
+        body = "".join(f"{letters[p]} {p}\n" for p in sorted(letters))
+        message = f"Home Assistant: {len(letters)} files changed\n\n{body}"
+        sha = self.write_commit(
+            parent, changes, [parent] if parent else [], author, message
+        )
+        for rel, data in changes.items():
+            key = rel.encode()
+            if data is None:
+                lock.entries.pop(key, None)
+                continue
+            mode = tracked[rel][0] if rel in tracked else 0o100644
+            lock.entries[key] = index_entry_from_stat(
+                stats[rel], Blob.from_string(data).id, mode
+            )
+        self.set_ref(_HEADS + branch.encode(), sha)
+        lock.commit()
+        return sha
