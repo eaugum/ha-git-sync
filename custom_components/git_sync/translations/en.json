@@ -133,7 +133,6 @@
     },
     "conflict": {
       "title": "Git Sync: changes on both sides",
-      "description": "Home Assistant and the remote both changed these files, and the changes cannot be merged automatically:\n\n{paths}\n\nNothing is pushed until the conflict is resolved.",
       "fix_flow": {
         "step": {
           "init": {

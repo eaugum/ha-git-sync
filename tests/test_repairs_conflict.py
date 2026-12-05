@@ -218,7 +218,11 @@ async def test_remote_changed_restarts_with_new_conflicts(
     result = await configure(hass, result, {})
     assert "+a: newer" in result["description_placeholders"]["diff"]
     result = await configure(hass, result, {"choice": "theirs"})
-    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["type"] is FlowResultType.CREATE_ENTRY, (
+        result.get("step_id"),
+        result.get("errors"),
+        result.get("description_placeholders"),
+    )
     assert remote_file(bare_remote, BRANCH, "a.yaml") == b"a: newer\n"
 
 
