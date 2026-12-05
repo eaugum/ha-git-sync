@@ -337,18 +337,27 @@ class LocalRepo:
         """
         parent = self.head()
         tracked = self.tree_files(parent, None)
+        gitlinks = self._tree_entries(parent)[1]
+
+        def eligible(rel: str) -> bool:
+            return not self._under(rel, gitlinks) and scope.matches(rel)
+
         changes: dict[str, bytes | None] = {}
+        stats: dict[str, os.stat_result] = {}
         letters: dict[str, str] = {}
-        for rel in status.added + status.modified:
+        for rel in filter(eligible, status.added + status.modified):
             try:
+                # stat first: a write between stat and read then mismatches
+                stats[rel] = os.lstat(self.root / rel)
                 changes[rel] = (self.root / rel).read_bytes()
             except FileNotFoundError:
+                stats.pop(rel, None)
                 if rel in tracked:
                     changes[rel] = None
                     letters[rel] = "D"
                 continue
             letters[rel] = "A" if rel in status.added else "M"
-        for rel in status.deleted + status.denied_tracked:
+        for rel in (*filter(eligible, status.deleted), *status.denied_tracked):
             changes[rel] = None
             letters[rel] = "D"
         if not changes:
@@ -368,7 +377,7 @@ class LocalRepo:
                 continue
             mode = tracked[rel][0] if rel in tracked else 0o100644
             lock.entries[key] = index_entry_from_stat(
-                os.lstat(self.root / rel), Blob.from_string(data).id, mode
+                stats[rel], Blob.from_string(data).id, mode
             )
         self.set_ref(_HEADS + branch.encode(), sha)
         lock.commit()

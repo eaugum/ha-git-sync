@@ -10,7 +10,7 @@ from dulwich.object_store import commit_tree_changes
 from dulwich.objects import Blob, Commit, Tree
 
 from custom_components.git_sync.const import DEFAULT_INCLUDE
-from custom_components.git_sync.gitrepo import LocalRepo
+from custom_components.git_sync.gitrepo import LocalRepo, WorktreeStatus
 from custom_components.git_sync.scope import Scope
 
 AUTHOR = "Home Assistant <ha@example.com>"
@@ -187,3 +187,22 @@ def test_nothing_to_commit_returns_none(tmp_path: Path) -> None:
     parent = _seed(repo, {"automations.yaml": (b"[]\n", 0o100644)})
     assert _commit(repo) is None
     assert repo.head() == parent
+
+
+def test_commit_worktree_guards_gitlinks_and_scope(tmp_path: Path) -> None:
+    repo = LocalRepo.init(tmp_path / "r", "main")
+    _seed(repo, {"automations.yaml": (b"[]\n", 0o100644)}, gitlinks=("esphome",))
+    (repo.root / "esphome").mkdir()
+    (repo.root / "esphome" / "node.yaml").write_text("a: 1\n")
+    (repo.root / "www").mkdir()
+    (repo.root / "www" / "x.js").write_text("x")
+    (repo.root / "scripts.yaml").write_text("{}\n")
+    status = WorktreeStatus(
+        added=("esphome/node.yaml", "www/x.js", "scripts.yaml"),
+    )
+    with repo.lock() as lock:
+        sha = repo.commit_worktree(_scope(), status, AUTHOR, lock)
+    files = _paths(repo, sha)
+    assert set(files) == {"automations.yaml", "scripts.yaml"}
+    assert repo._repo[repo._repo[sha].tree][b"esphome"] == (0o160000, b"1" * 40)
+    assert repo._repo[sha].message.endswith(b"\n\nA scripts.yaml\n")
