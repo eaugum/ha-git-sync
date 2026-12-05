@@ -1,3 +1,4 @@
 pytest-homeassistant-custom-component==0.13.375
 dulwich==1.2.22
+merge3==1.0.0
 ruff==0.15.0

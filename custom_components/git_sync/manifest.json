@@ -7,6 +7,6 @@
   "integration_type": "service",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/eaugum/ha-git-sync/issues",
-  "requirements": ["dulwich==1.2.22"],
+  "requirements": ["dulwich==1.2.22", "merge3==1.0.0"],
   "version": "0.1.0"
 }
