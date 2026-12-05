@@ -14,7 +14,7 @@
 
 - Domain `git_sync`, display name "Git Sync", repo `eaugum/ha-git-sync`, MIT license.
 - All code, comments, docs, commit messages, issues and PR text are in English.
-- `manifest.json` `requirements`: `["dulwich==1.2.22"]`. No external `git` binary, in code or in tests (tests build their commits with dulwich).
+- `manifest.json` `requirements`: `["dulwich==1.2.22", "merge3==1.0.0"]` (merge3 is dulwich's `merge` extra, required by its text merge). No external `git` binary, in code or in tests (tests build their commits with dulwich).
 - Every git and filesystem call runs in the executor (`hass.async_add_executor_job`). The event loop never does file I/O or network I/O.
 - Network operations use `dulwich.client.get_transport_and_path(..., timeout=NETWORK_TIMEOUT)`, with `NETWORK_TIMEOUT = 30` seconds. Each engine call from the coordinator is wrapped in `asyncio.timeout(CYCLE_TIMEOUT)`, with `CYCLE_TIMEOUT = 300`.
 - Hard deny list, verbatim and not configurable: `secrets.yaml`, `**/secrets.yaml`, `.storage/**`, `.cloud/**`, `.git/**`, `*.db`, `*.db-*`, `*.log*`, `*.key`, `*.pem`, `id_*`, `.ssh/**`, `ssh/**`, `zigbee2mqtt/**`, `deps/**`, `tts/**`, `.cache/**`, `custom_components/**`, `.HA_VERSION`, `.git_sync/**`.

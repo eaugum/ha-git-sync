@@ -206,3 +206,28 @@ def test_commit_worktree_guards_gitlinks_and_scope(tmp_path: Path) -> None:
     assert set(files) == {"automations.yaml", "scripts.yaml"}
     assert repo._repo[repo._repo[sha].tree][b"esphome"] == (0o160000, b"1" * 40)
     assert repo._repo[sha].message.endswith(b"\n\nA scripts.yaml\n")
+
+
+def test_commit_uses_provided_contents_without_rereading(tmp_path: Path) -> None:
+    repo = LocalRepo.init(tmp_path / "r", "main")
+    _seed(repo, {"a.yaml": (b"a: 1\n", 0o100644), "b.yaml": (b"b: 1\n", 0o100644)})
+    (repo.root / "a.yaml").write_bytes(b"a: 2\n")
+    (repo.root / "b.yaml").write_bytes(b"b: 2\n")
+    (repo.root / "c.yaml").write_bytes(b"c: 1\n")
+    status = repo.status(_scope())
+    provided = repo.read_file("a.yaml")
+    # Rewritten after it was read: the provided bytes must win.
+    (repo.root / "a.yaml").write_bytes(b"a: 3\n")
+    contents = {"a.yaml": provided, "c.yaml": None}
+
+    with repo.lock() as lock:
+        sha = repo.commit_worktree(_scope(), status, AUTHOR, lock, contents=contents)
+
+    files = _paths(repo, sha)
+    store = repo._repo.object_store
+    assert store[files["a.yaml"][1]].data == b"a: 2\n"
+    assert store[files["b.yaml"][1]].data == b"b: 2\n"  # not provided: read here
+    assert "c.yaml" not in files  # None: treated as vanished
+    with open(repo.root / ".git" / "index", "rb") as f:
+        index = read_index_dict(f)
+    assert index[b"a.yaml"].sha == Blob.from_string(b"a: 2\n").id
