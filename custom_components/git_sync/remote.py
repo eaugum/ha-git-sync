@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from dulwich.client import HTTPUnauthorized, get_transport_and_path
 from dulwich.errors import GitProtocolError, HangupException, NotGitRepository
 from dulwich.graph import can_fast_forward
+from urllib3.exceptions import HTTPError as Urllib3Error
 
 from .const import NETWORK_TIMEOUT
 from .errors import AuthError, GitSyncError, PushRejected, RemoteUnreachable
@@ -76,6 +77,8 @@ def map_error(exc: BaseException, token: str | None = None) -> GitSyncError | No
         if match:
             return AuthError(f"the remote rejected the credentials (HTTP {match[1]})")
         return RemoteUnreachable(_redact(message, token))
+    if isinstance(exc, Urllib3Error):
+        return RemoteUnreachable(_redact(f"{type(exc).__name__}: {exc}", token))
     if isinstance(exc, OSError):  # includes TimeoutError and ConnectionError
         return RemoteUnreachable(_redact(f"{type(exc).__name__}: {exc}", token))
     return None

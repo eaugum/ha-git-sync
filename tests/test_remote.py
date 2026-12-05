@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from dulwich.client import HTTPUnauthorized, SendPackResult
@@ -10,8 +11,11 @@ from dulwich.errors import GitProtocolError, HangupException, NotGitRepository
 from dulwich.objects import Blob, Commit, Tree
 from dulwich.repo import Repo
 from gitutil import make_remote_commit, remote_file, remote_tip
+from urllib3.exceptions import HTTPError as Urllib3Error
+from urllib3.exceptions import ProxyError, ReadTimeoutError
 
 from custom_components.git_sync import remote as remote_mod
+from custom_components.git_sync.const import NETWORK_TIMEOUT
 from custom_components.git_sync.errors import (
     AuthError,
     PushRejected,
@@ -205,6 +209,9 @@ def test_local_repo_unchanged_by_failed_fetch(tmp_path: Path, repo: LocalRepo) -
         (TimeoutError("timed out"), RemoteUnreachable),
         (ConnectionRefusedError("refused"), RemoteUnreachable),
         (OSError("boom"), RemoteUnreachable),
+        (ReadTimeoutError(None, "https://x/", "read timed out"), RemoteUnreachable),
+        (ProxyError("proxy", OSError("x")), RemoteUnreachable),
+        (Urllib3Error("generic"), RemoteUnreachable),
     ],
 )
 def test_map_error(exc: Exception, expected: type) -> None:
@@ -222,3 +229,51 @@ def test_map_error_never_leaks_token() -> None:
     assert mapped is not None and token not in str(mapped)
     mapped = map_error(OSError(f"cannot reach {token}"), token)
     assert mapped is not None and token not in str(mapped)
+
+
+def test_map_error_urllib3_redacts_token() -> None:
+    mapped = map_error(Urllib3Error("failed ghp_secret"), "ghp_secret")
+    assert isinstance(mapped, RemoteUnreachable) and "ghp_secret" not in str(mapped)
+
+
+def _recording(monkeypatch: pytest.MonkeyPatch) -> dict:
+    calls: dict = {}
+
+    class FakeClient:
+        def get_refs(self, path, **kwargs):
+            return SimpleNamespace(refs={})
+
+    def fake(url, **kwargs):
+        calls["url"] = url
+        calls["kwargs"] = kwargs
+        return FakeClient(), "p"
+
+    monkeypatch.setattr(remote_mod, "get_transport_and_path", fake)
+    return calls
+
+
+def test_credentials_and_timeout_passed(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _recording(monkeypatch)
+    url = "https://github.com/o/r.git"
+    ls_remote(RemoteConfig(url, "main", "me", "tok"))
+    assert calls["kwargs"] == {
+        "username": "me",
+        "password": "tok",
+        "timeout": NETWORK_TIMEOUT,
+    }
+
+
+def test_default_username_used_when_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _recording(monkeypatch)
+    ls_remote(RemoteConfig("https://github.com/o/r.git", "main", None, "tok"))
+    assert calls["kwargs"]["username"] == "x-access-token"
+    assert calls["kwargs"]["password"] == "tok"
+    assert calls["kwargs"]["timeout"] == NETWORK_TIMEOUT
+
+
+def test_no_token_sends_no_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _recording(monkeypatch)
+    ls_remote(RemoteConfig("https://github.com/o/r.git", "main", "me", None))
+    assert calls["kwargs"]["username"] is None
+    assert calls["kwargs"]["password"] is None
+    assert calls["kwargs"]["timeout"] == NETWORK_TIMEOUT
