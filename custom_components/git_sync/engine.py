@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import os
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,6 +25,9 @@ MERGED_REF = b"refs/git_sync/merged"
 REMOTE_REF_PREFIX = b"refs/git_sync/remote/"
 MAX_INCOMING_COMMITS = 50
 _GITLINK = 0o160000
+_SYMLINK = 0o120000
+# Above this many line pairs, line counts use a linear approximation.
+_EXACT_DIFF_LIMIT = 4_000_000
 MERGE_MESSAGE = "Merge remote changes into Home Assistant"
 
 
@@ -101,16 +105,41 @@ def _decode(data: bytes) -> str | None:
         return None
 
 
+def _split_lines(text: str) -> list[str]:
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return lines
+
+
 def _line_counts(old: bytes, new: bytes) -> tuple[int | None, int | None]:
     old_text, new_text = _decode(old), _decode(new)
     if old_text is None or new_text is None:
         return None, None
+    old_lines, new_lines = _split_lines(old_text), _split_lines(new_text)
+    start = 0
+    limit = min(len(old_lines), len(new_lines))
+    while start < limit and old_lines[start] == new_lines[start]:
+        start += 1
+    end = 0
+    while end < limit - start and old_lines[-1 - end] == new_lines[-1 - end]:
+        end += 1
+    old_mid = old_lines[start : len(old_lines) - end]
+    new_mid = new_lines[start : len(new_lines) - end]
+    if len(old_mid) * len(new_mid) > _EXACT_DIFF_LIMIT:
+        # SequenceMatcher is quadratic in the worst case; fall back to a linear
+        # multiset comparison (exact unless lines repeat or move around).
+        old_count, new_count = Counter(old_mid), Counter(new_mid)
+        return (
+            sum((new_count - old_count).values()),
+            sum((old_count - new_count).values()),
+        )
     added = removed = 0
-    for line in difflib.ndiff(old_text.splitlines(), new_text.splitlines()):
-        if line.startswith("+ "):
-            added += 1
-        elif line.startswith("- "):
-            removed += 1
+    matcher = difflib.SequenceMatcher(None, old_mid, new_mid, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag != "equal":
+            removed += i2 - i1
+            added += j2 - j1
     return added, removed
 
 
@@ -276,8 +305,9 @@ class SyncEngine:
             if before == after:
                 continue
             under_link = any(path.startswith(g + "/") for g in gitlinks)
-            is_link = _GITLINK in (before[0] if before else 0, after[0] if after else 0)
-            if under_link or is_link or not scope.matches(path):
+            modes = (before[0] if before else 0, after[0] if after else 0)
+            special = _GITLINK in modes or _SYMLINK in modes
+            if under_link or special or not scope.matches(path):
                 not_applied.append(path)
                 continue
             old_data = store[before[1]].data if before else b""

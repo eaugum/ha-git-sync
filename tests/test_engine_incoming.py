@@ -228,3 +228,54 @@ def test_paths_under_gitlink_are_not_applied(
     assert inc is not None
     assert inc.files == ()
     assert inc.not_applied == ("packages/sub", "packages/sub/x.yaml")
+
+
+def test_line_counts_large_file_is_fast(engine: SyncEngine, bare_remote: Path) -> None:
+    import time
+
+    old = "".join(f"line {i}\n" for i in range(20000))
+    make_remote_commit(bare_remote, BRANCH, {"packages/big.yaml": old.encode()})
+    engine.fetch()
+    engine.repo.set_ref(
+        b"refs/heads/" + BRANCH.encode(),
+        engine.repo.get_ref(b"refs/git_sync/remote/" + BRANCH.encode()),
+    )
+    new = "".join(
+        f"changed {i}\n" if i % 4 == 0 else f"line {i}\n" for i in range(20000)
+    )
+    make_remote_commit(bare_remote, BRANCH, {"packages/big.yaml": new.encode()})
+    engine.fetch()
+
+    start = time.monotonic()
+    inc = engine.incoming()
+    elapsed = time.monotonic() - start
+
+    assert inc is not None
+    assert inc.files == (FileChange("packages/big.yaml", "modified", 5000, 5000),)
+    assert elapsed < 1
+
+
+def test_line_counts_split_on_newline_only(
+    engine: SyncEngine, bare_remote: Path
+) -> None:
+    make_remote_commit(bare_remote, BRANCH, {"packages/a.yaml": b"a\x0bb\x0cc\n"})
+    engine.fetch()
+    inc = engine.incoming()
+    assert inc is not None
+    assert inc.files == (FileChange("packages/a.yaml", "added", 1, 0),)
+
+
+def test_symlink_entries_are_not_applied(engine: SyncEngine, bare_remote: Path) -> None:
+    from dulwich.objects import Blob
+    from dulwich.repo import Repo
+
+    repo = Repo(str(bare_remote))
+    blob = Blob.from_string(b"../secrets.yaml")
+    repo.object_store.add_object(blob)
+    repo.close()
+    _gitlink_remote(bare_remote, [(b"packages/link", 0o120000, blob.id)])
+    engine.fetch()
+    inc = engine.incoming()
+    assert inc is not None
+    assert inc.files == ()
+    assert inc.not_applied == ("packages/link",)
