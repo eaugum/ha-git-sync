@@ -17,3 +17,24 @@ if _repo_components not in custom_components.__path__:
 def auto_enable_custom_integrations(enable_custom_integrations):
     """Allow Home Assistant to load the custom integration under test."""
     yield
+
+
+@pytest.fixture
+def bare_remote(tmp_path: Path) -> Path:
+    """An empty bare repository to use as the remote."""
+    from gitutil import make_bare
+
+    return make_bare(tmp_path / "remote.git")
+
+
+@pytest.fixture
+def config_dir(tmp_path: Path) -> Path:
+    """A fake /config with in-scope, secret and runtime files."""
+    root = tmp_path / "config"
+    (root / ".storage").mkdir(parents=True)
+    (root / "configuration.yaml").write_text("homeassistant:\n  name: Home\n")
+    (root / "automations.yaml").write_text("[]\n")
+    (root / "secrets.yaml").write_text("wifi: hunter2\n")
+    (root / ".storage" / "core.config").write_text("{}\n")
+    (root / "home-assistant_v2.db").write_bytes(b"\x00sqlite")
+    return root

@@ -1,0 +1,44 @@
+"""Exceptions raised by Git Sync."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .secret_scan import SecretFinding
+
+
+class GitSyncError(Exception):
+    """Base class for all Git Sync errors."""
+
+
+class AuthError(GitSyncError):
+    """The remote rejected the credentials."""
+
+
+class RemoteUnreachable(GitSyncError):
+    """The remote could not be reached."""
+
+
+class PushRejected(GitSyncError):
+    """The remote refused the push (for example a non-fast-forward)."""
+
+
+class LockHeld(GitSyncError):
+    """Another process holds `.git/index.lock`."""
+
+
+class BranchMismatch(GitSyncError):
+    """The local repository is not on the configured branch."""
+
+
+class SecretsFound(GitSyncError):
+    """The secret scan found suspected secrets in files about to be committed."""
+
+    def __init__(self, findings: list[SecretFinding]) -> None:
+        super().__init__(f"{len(findings)} suspected secret(s) found")
+        self.findings = findings
+
+
+class ConflictsOpen(GitSyncError):
+    """Unresolved conflicts block this operation."""
