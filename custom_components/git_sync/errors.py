@@ -28,6 +28,10 @@ class LockHeld(GitSyncError):
     """Another process holds `.git/index.lock`."""
 
 
+class RemoteChanged(GitSyncError):
+    """The remote branch moved after a first-sync plan was made."""
+
+
 class BranchMismatch(GitSyncError):
     """The local repository is not on the configured branch."""
 
