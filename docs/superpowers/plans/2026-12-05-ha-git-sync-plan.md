@@ -84,7 +84,7 @@ hacs.json, pyproject.toml, requirements_test.txt, README.md, LICENSE
 
 **Files:**
 - Create: `custom_components/git_sync/__init__.py`, `manifest.json`, `const.py`, `config_flow.py` (stub), `strings.json`, `translations/en.json`
-- Create: `hacs.json`, `pyproject.toml`, `requirements_test.txt`, `.gitignore`
+- Create: `hacs.json`, `pyproject.toml`, `requirements_test.txt`, `.gitignore` (include `.superpowers/`), `README.md` (a short stub — the HACS action fails without one; Task 18 writes the full README)
 - Create: `.github/workflows/tests.yml`, `.github/workflows/validate.yml`
 - Test: `tests/conftest.py`, `tests/test_init.py`
 
@@ -221,8 +221,8 @@ def test_private_key_header_in_non_yaml(): assert scan_file("x.txt", b"-----BEGI
   - `LocalRepo.head() -> bytes | None`, `get_ref(name: bytes) -> bytes | None`, `set_ref(name: bytes, sha: bytes) -> None`.
   - `LocalRepo.lock() -> ContextManager[IndexLock]`. It creates `.git/index.lock` with `O_CREAT|O_EXCL` and raises `LockHeld` if the file exists. `IndexLock.entries` is a mutable dict loaded with `read_index_dict`. `IndexLock.commit()` writes it into the lock file with `write_index_dict` and renames it to `.git/index`. Exiting without `commit()` unlinks the lock.
   - `LocalRepo.tree_files(commit: bytes | None, scope: Scope | None) -> dict[str, tuple[int, bytes]]` (path → (mode, blob sha)). It skips gitlinks and everything under them. `scope=None` means all paths.
-  - `@dataclass(frozen=True) Status(added, modified, deleted, denied_tracked: tuple[str, ...])` with `changed` = added+modified+deleted, and `is_clean`.
-  - `LocalRepo.status(scope: Scope) -> Status`. Disk blob hashes are cached in memory, keyed by `(path, mtime_ns, size)`. `denied_tracked` lists HEAD entries that match `is_denied`.
+  - `@dataclass(frozen=True) WorktreeStatus(added, modified, deleted, denied_tracked: tuple[str, ...])` (named so it never collides with `const.Status`) with `changed` = added+modified+deleted, and `is_clean`.
+  - `LocalRepo.status(scope: Scope) -> WorktreeStatus`. Disk blob hashes are cached in memory, keyed by `(path, mtime_ns, size)`. `denied_tracked` lists HEAD entries that match `is_denied`.
 - `tests/gitutil.py`:
   - `make_bare(path) -> Path`
   - `make_remote_commit(bare: Path, branch: str, files: dict[str, bytes | None], message="remote") -> bytes` (builds on the current tip; None deletes)
@@ -257,7 +257,7 @@ def test_private_key_header_in_non_yaml(): assert scan_file("x.txt", b"-----BEGI
 **Interfaces:**
 - Produces:
   - `LocalRepo.write_commit(parent_tree_commit: bytes | None, changes: Mapping[str, bytes | None], parents: Sequence[bytes], author: str, message: str) -> bytes`. It builds the tree with `dulwich.object_store.commit_tree_changes` from the tree of `parent_tree_commit`, adds the blobs, and returns the commit sha. It does not move any ref. `author` has the form `"Name <email>"`, which is used as both author and committer.
-  - `LocalRepo.commit_worktree(scope: Scope, status: Status, author: str, lock: IndexLock) -> bytes | None`. It commits `status.changed` and removes `status.denied_tracked`. The message is `Home Assistant: <n> files changed`, and the body lists each file prefixed by `A `, `M ` or `D `. It moves the branch ref and updates `lock.entries` for the committed paths (stat data from disk, deleted and denied paths removed), then calls `lock.commit()`. It returns None when there is nothing to commit.
+  - `LocalRepo.commit_worktree(scope: Scope, status: WorktreeStatus, author: str, lock: IndexLock) -> bytes | None`. It commits `status.changed` and removes `status.denied_tracked`. The message is `Home Assistant: <n> files changed`, and the body lists each file prefixed by `A `, `M ` or `D `. It moves the branch ref and updates `lock.entries` for the committed paths (stat data from disk, deleted and denied paths removed), then calls `lock.commit()`. It returns None when there is nothing to commit.
   - `LocalRepo.write_tree_commit(tree: bytes, parents: Sequence[bytes], author: str, message: str) -> bytes` (for merge commits).
 
 - [ ] **Step 1: Write the failing tests:**
@@ -268,7 +268,7 @@ def test_private_key_header_in_non_yaml(): assert scan_file("x.txt", b"-----BEGI
   - `test_commit_leaves_gitlink_untouched`: the parent tree has a gitlink at `esphome` and disk has `esphome/node.yaml`. The commit keeps the gitlink entry and does not add `esphome/node.yaml`.
   - `test_nothing_to_commit_returns_none`.
 - [ ] **Step 2: Run** `pytest tests/test_gitrepo_commit.py -v`. Expected: FAIL.
-- [ ] **Step 3: Implement** the three methods. `Scope.matches` must also return False for any path under a gitlink in HEAD: `status()` passes the gitlink prefixes from `tree_files` and filters with them.
+- [ ] **Step 3: Implement** the three methods. `Scope` itself is unchanged: `status()` and `commit_worktree()` take the gitlink prefixes from `tree_files` and drop any path under them.
 - [ ] **Step 4: Run** the tests. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(git): commit in-scope changes on top of parent tree`.
 
@@ -538,7 +538,7 @@ Fast path: if `refs/git_sync/merged` equals R and L is unchanged since that merg
     - `branch_mismatch_<entry_id>` on `BranchMismatch`
     - `denied_tracked_<entry_id>` (not fixable, lists paths, explains that they remain in history)
   - The conflict and secret issues are created here as `is_fixable=True` with ids `conflict_<entry_id>` and `secret_<entry_id>`. Their flows come in Tasks 15–16.
-  - `async_setup_entry` builds the coordinator, does a first refresh in the background (setup never blocks on network), forwards platforms (`update`, `sensor`), and registers the services once. `async_unload_entry` cancels the timers.
+  - `async_setup_entry` builds the coordinator, does a first refresh in the background (setup never blocks on network), forwards the platforms that exist so far (none in this task; Task 14 adds `update`, Task 17 adds `sensor`). Services are registered in Task 17, not here. `async_unload_entry` cancels the timers.
 
 - [ ] **Step 1: Write the failing tests** (with `freezer`/`async_fire_time_changed`):
   - `test_file_change_pushed_after_debounce`: edit `automations.yaml`; advance 15 s → not pushed; advance 60 s more → the remote has the change and a `git_sync_pushed` event was fired.
@@ -567,7 +567,7 @@ Fast path: if `refs/git_sync/merged` equals R and L is unchanged since that merg
 **Interfaces:**
 - Consumes: `remote.ls_remote`, `LocalRepo`, `SyncEngine.plan_first_sync/apply_first_sync`, `Scope`.
 - Steps:
-  1. `user` (remote) takes `url`, `branch` (default `main`), `username` (optional) and `token` (password selector). The URL scheme must be in `ALLOWED_URL_SCHEMES`, otherwise the error is `invalid_url`. `ls_remote` runs in the executor: `AuthError` → `invalid_auth`, and `RemoteUnreachable` → `cannot_connect`. The unique id is the normalised URL + branch, and a duplicate aborts with `already_configured`.
+  1. `user` (remote) takes `url`, `branch` (default `main`), `username` (optional) and `token` (password selector). The URL scheme must be in `const.ALLOWED_URL_SCHEMES`, read at call time via the module (`from . import const` … `const.ALLOWED_URL_SCHEMES`) so tests can monkeypatch it, otherwise the error is `invalid_url`. `ls_remote` runs in the executor: `AuthError` → `invalid_auth`, and `RemoteUnreachable` → `cannot_connect`. The unique id is the normalised URL + branch, and a duplicate aborts with `already_configured`.
   2. `local_repo` is a form with no fields that shows the description placeholders `{state}`: either "existing repository on branch X, remotes: …" or "a new repository will be initialised". A detached HEAD or a different branch aborts with `branch_mismatch`, which names both branches.
   3. `scope` takes `include` and `exclude` (text selectors, multiple), `author_name` (default `Home Assistant`) and `author_email` (default `git-sync@homeassistant.local`).
   4. `confirm` calls `plan_first_sync()` and shows the kind, `will_change` (capped at 50 lines + "…and n more") and `denied_tracked`. On submit it calls `apply_first_sync(plan)`: a stale plan → `remote_changed` error, back to `confirm`. Then it creates the entry with `data` = url, branch, username, token and `options` = scope, author and the interval defaults.
