@@ -18,6 +18,10 @@ jobs:
           TAG: ${{ github.event.release.tag_name }}
         run: |
           version="${TAG#v}"
+          if ! [[ "$version" =~ ^[0-9]+(\.[0-9]+)*([.-][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Tag $TAG is not a version"
+            exit 1
+          fi
           manifest=custom_components/git_sync/manifest.json
           jq --arg version "$version" '.version = $version' "$manifest" > manifest.tmp
           mv manifest.tmp "$manifest"

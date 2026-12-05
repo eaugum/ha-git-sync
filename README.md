@@ -282,7 +282,9 @@ The same pattern works for `scripts.yaml` (`script.reload`) and `scenes.yaml` (`
 - **No host-specific features.** Git Sync doesn't open pull requests or call GitHub's API.
 - **No submodules, Git LFS, multiple remotes or multiple branches** per entry, and only one entry.
 - **No git client UI.** There is no history browser and no arbitrary diffs.
-- **File↔folder swaps.** Suppose one side turns a file into a folder of the same name, or the reverse (for example `packages/lights.yaml` becomes `packages/lights.yaml/on.yaml`), and the other side also changed that path. Then the file and everything under it are reported as a conflict, even if the edits don't overlap. Install also refuses an incoming swap like this and writes nothing. Make the swap on disk by hand, and let Git Sync commit it.
+- **File↔folder swaps.** Suppose one side turns a file into a folder of the same name, or the reverse (for example `packages/lights.yaml` becomes `packages/lights.yaml/on.yaml`).
+  - If the other side also changed that path, the file and everything under it are reported as a conflict, even if the edits don't overlap.
+  - Any incoming swap, even one where Home Assistant changed nothing, makes Install fail as a whole: nothing is written, including the other files in the same update. Make the swap on disk by hand and let Git Sync commit it; the next Install then goes through.
 - **The secret scan has blind spots.** Key-based detection covers `key: value` lines in YAML files only. It doesn't see flow-style YAML (`{password: hunter2}`) or values in JSON files. The token formats are found in any file.
 - **Backups hold only the files that Install changed.** They are not a full backup of `/config`. Use Home Assistant's own backups for that.
 - **Backups follow the current scope.** If you narrow the scope after an install, restoring that install's backup is refused when any of its files is now out of scope. Nothing is restored in that case.
@@ -291,7 +293,7 @@ The same pattern works for `scripts.yaml` (`script.reload`) and `scenes.yaml` (`
 
 ## Brand assets
 
-The integration ships its own icon in `custom_components/git_sync/brand/`. Submitting the brand assets to the [home-assistant/brands](https://github.com/home-assistant/brands) repository is still to do. Until then, the HACS validation in CI skips the `brands` check.
+The integration ships its own icon in `custom_components/git_sync/brand/`, which Home Assistant 2026.3 and later shows directly. Still to do: check whether the HACS `brands` validation accepts these local brand images, or submit the assets to the [home-assistant/brands](https://github.com/home-assistant/brands) repository, so that CI no longer needs to skip the `brands` check.
 
 ## License
 
