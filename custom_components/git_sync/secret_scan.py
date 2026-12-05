@@ -13,8 +13,11 @@ _TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("gitlab_token", re.compile(r"glpat-[A-Za-z0-9_-]{20,}")),
     ("aws_key", re.compile(r"AKIA[0-9A-Z]{16}")),
     ("slack_token", re.compile(r"xox[abprs]-[A-Za-z0-9-]{10,}")),
-    ("private_key", re.compile(r"-----BEGIN ([A-Z]+ )*PRIVATE KEY-----")),
-    ("jwt", re.compile(r"eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}")),
+    ("private_key", re.compile(r"-----BEGIN (?:[A-Z]{1,20} ){0,5}PRIVATE KEY-----")),
+    (
+        "jwt",
+        re.compile(r"(?<![\w-])eyJ[\w-]{10,2000}\.eyJ[\w-]{10,2000}\.[\w-]{10,2000}"),
+    ),
 )
 
 _SECRET_KEY = re.compile(
@@ -59,6 +62,21 @@ def _unquote(value: str) -> str:
     return value
 
 
+def _next_line_value(key_line: str, following: list[str]) -> str:
+    """Return a plain scalar on the line after a key with no inline value, else ''."""
+    indent = len(key_line) - len(key_line.lstrip())
+    for text in following:
+        stripped = text.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if len(text) - len(text.lstrip()) <= indent:
+            return ""
+        if stripped.startswith("- ") or stripped == "-" or _KEY_LINE.match(text):
+            return ""
+        return stripped
+    return ""
+
+
 def _literal_value(value: str, following: list[str]) -> str | None:
     """Return the literal secret value for a key's raw value, or None if not literal."""
     value = _strip_comment(value)
@@ -86,7 +104,7 @@ def _line_hash(text: str) -> str:
 
 def scan_file(path: str, data: bytes) -> list[SecretFinding]:
     """Scan one file's content and return its findings."""
-    lines = data.decode("utf-8", errors="replace").split("\n")
+    lines = data.decode("utf-8-sig", errors="replace").split("\n")
     is_yaml = path.lower().endswith((".yaml", ".yml"))
     findings: list[SecretFinding] = []
     for idx, raw in enumerate(lines):
@@ -106,9 +124,13 @@ def scan_file(path: str, data: bytes) -> list[SecretFinding]:
         if not is_yaml:
             continue
         m = _KEY_LINE.match(raw.rstrip("\r"))
-        if not m or m.group(3) is None or not _SECRET_KEY.match(m.group(2)):
+        if not m or not _SECRET_KEY.match(m.group(2)):
             continue
-        value = _literal_value(m.group(3), lines[idx + 1 :])
+        following = lines[idx + 1 :]
+        raw_value = m.group(3) or ""
+        if _strip_comment(raw_value) == "":
+            raw_value = _next_line_value(raw, following)
+        value = _literal_value(raw_value, following)
         if value is not None:
             findings.append(
                 SecretFinding(path, idx + 1, "literal_secret", _mask(value), digest)

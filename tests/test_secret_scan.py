@@ -136,3 +136,52 @@ def test_finding_is_frozen():
     f = SecretFinding("a", 1, "jwt", "ey…(3)", "h")
     with pytest.raises(AttributeError):
         f.line = 2  # type: ignore[misc]
+
+
+def test_next_line_plain_scalar_found():
+    f = scan_file("c.yaml", b"password:\n  hunter2\n")
+    assert [(x.kind, x.line) for x in f] == [("literal_secret", 1)]
+
+
+def test_next_line_skips_blank_and_comment():
+    assert scan_file("c.yaml", b"password:\n\n  # c\n  hunter2\n")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        b"password:\n  user: x\n",
+        b"password:\n  - a\n",
+        b"password:\nother: x\n",
+        b"password:\n  !secret pw\n",
+        b"password:\n",
+    ],
+)
+def test_next_line_negative_cases(text):
+    assert scan_file("c.yaml", text) == []
+
+
+def test_bom_on_first_line():
+    f = scan_file("c.yaml", b"\xef\xbb\xbfpassword: hunter2\n")
+    assert f[0].line == 1 and f[0].kind == "literal_secret"
+
+
+def test_two_distinct_tokens_same_kind_on_line():
+    a, b = "ghp_" + "a" * 36, "ghp_" + "b" * 36
+    assert len(scan_file("a.txt", f"{a} {b}".encode())) == 2
+
+
+@pytest.mark.parametrize(
+    "unit", [b"eyJ", b"github_pat_", b"glpat-", b"xoxb-", b"-----BEGIN A ", b"AKIA"]
+)
+def test_pathological_lines_are_fast(unit):
+    import time
+
+    start = time.monotonic()
+    scan_file("a.txt", unit * 200_000)
+    assert time.monotonic() - start < 1
+
+
+def test_jwt_still_found_after_bounding():
+    tok = "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.abcdefghijkl"
+    assert scan_file("a.txt", f"Bearer {tok}".encode())[0].kind == "jwt"
