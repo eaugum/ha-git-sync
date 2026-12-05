@@ -138,6 +138,24 @@
     "secret": {
       "title": "Git Sync: suspected secrets blocked a commit",
       "description": "The secret scan found values that look like secrets in files about to be committed:\n\n{findings}\n\nNothing was committed or pushed. Move the values to `secrets.yaml` and reference them with `!secret`."
+    },
+    "config_check_failed": {
+      "title": "Git Sync: configuration check failed after install",
+      "description": "The configuration check found errors after Git Sync installed the remote changes:\n\n{errors}\n\nNothing was reloaded or restarted. Fix the files, or restore the previous version from the backup taken before the install."
+    }
+  },
+  "exceptions": {
+    "conflict_open": {
+      "message": "Install stopped: Home Assistant and the remote both changed the same files. Resolve the conflict in Settings > System > Repairs, then install again."
+    },
+    "secret_blocked": {
+      "message": "Install stopped: suspected secrets in local changes blocked the commit that must come first. See Settings > System > Repairs."
+    },
+    "install_failed": {
+      "message": "Install failed: {error}"
+    },
+    "install_still_running": {
+      "message": "The install is taking longer than expected and is still running in the background. A notification follows when it finishes."
     }
   }
 }
