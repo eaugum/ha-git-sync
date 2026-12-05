@@ -133,7 +133,30 @@
     },
     "conflict": {
       "title": "Git Sync: changes on both sides",
-      "description": "Home Assistant and the remote both changed these files, and the changes cannot be merged automatically:\n\n{paths}\n\nNothing is pushed until the conflict is resolved."
+      "description": "Home Assistant and the remote both changed these files, and the changes cannot be merged automatically:\n\n{paths}\n\nNothing is pushed until the conflict is resolved.",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Resolve the conflict",
+            "description": "Home Assistant and the remote both changed these files:\n\n{paths}\n\n- Home Assistant: {ha_commit}\n- Remote: {remote_commit}\n\nNext, choose for each file which version to keep. Files changed on only one side merge automatically. When you have chosen for every file, the merge is committed and pushed to the remote.\n\nNothing in /config changes now: files where you choose \"Use remote version\" reach /config only on the next Install, like any other incoming change."
+          },
+          "file": {
+            "title": "File {index} of {total}: {path}",
+            "description": "`{path}`\n\n- Home Assistant: {ha_commit}\n- Remote: {remote_commit}\n\nChanges from the Home Assistant version to the remote version:\n\n{diff}\n\nIf you use the remote version, it reaches /config only on the next Install.",
+            "data": {
+              "choice": "Version to keep"
+            }
+          }
+        },
+        "error": {
+          "remote_changed": "The remote branch changed while you were choosing, so nothing was pushed. The files below are up to date; choose again.",
+          "resolve_failed": "Resolving the conflict failed: {error}"
+        },
+        "abort": {
+          "no_conflicts": "There is no conflict to resolve any more.",
+          "not_loaded": "The Git Sync entry is not loaded. Reload it and try again."
+        }
+      }
     },
     "secret": {
       "title": "Git Sync: suspected secrets blocked a commit",
@@ -156,6 +179,14 @@
     },
     "install_still_running": {
       "message": "The install is taking longer than expected and is still running in the background. A notification follows when it finishes."
+    }
+  },
+  "selector": {
+    "choice": {
+      "options": {
+        "ours": "Keep Home Assistant version",
+        "theirs": "Use remote version"
+      }
     }
   }
 }

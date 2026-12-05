@@ -625,12 +625,16 @@ class SyncEngine:
             return ()
         return merge(repo, head, tip).conflicts
 
-    def resolve_conflicts(self, choices: Mapping[str, Choice]) -> bytes:
+    def resolve_conflicts(
+        self, choices: Mapping[str, Choice], expected_tip: bytes | None = None
+    ) -> bytes:
         """Merge the remote tip with the chosen sides and push the merge.
 
         HEAD and the working tree are left alone; a "theirs" choice reaches
         disk only through Install. Raises ValueError if a conflict has no
-        choice. If the branches no longer diverge, returns HEAD unchanged.
+        choice, and RemoteChanged if `expected_tip` is given and the freshly
+        fetched tip differs (the choices were made on other versions). If the
+        branches no longer diverge, returns HEAD unchanged.
         """
         cfg = self.cfg
         repo = self._repo
@@ -640,6 +644,8 @@ class SyncEngine:
             if head is None:
                 raise GitSyncError("nothing to resolve: the branch has no commits")
             tip = remote.fetch(repo, cfg.remote)
+            if expected_tip is not None and tip != expected_tip:
+                raise RemoteChanged("the remote branch changed, review again")
             if relation(repo, head, tip) is not Relation.DIVERGED:
                 return head
             tree = resolve(repo, merge(repo, head, tip), choices)
