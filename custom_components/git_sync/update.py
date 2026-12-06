@@ -65,6 +65,15 @@ def reload_hints(files: Sequence[str]) -> list[str]:
     return [hint for hint in _HINT_ORDER if hint in found]
 
 
+def device_info(coordinator: GitSyncCoordinator) -> DeviceInfo:
+    """The entry's service device, shared by all Git Sync entities."""
+    return DeviceInfo(
+        identifiers={(DOMAIN, coordinator.config_entry.entry_id)},
+        name=f"Git Sync {coordinator.repo_slug}",
+        entry_type=DeviceEntryType.SERVICE,
+    )
+
+
 def _plural(count: int, word: str) -> str:
     return f"{count} {word}" if count == 1 else f"{count} {word}s"
 
@@ -90,13 +99,8 @@ class GitSyncUpdate(CoordinatorEntity["GitSyncCoordinator"], UpdateEntity):
     def __init__(self, coordinator: GitSyncCoordinator) -> None:
         """Create the entity on the entry's service device."""
         super().__init__(coordinator)
-        entry_id = coordinator.config_entry.entry_id
-        self._attr_unique_id = f"{entry_id}_update"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry_id)},
-            name=f"Git Sync {coordinator.repo_slug}",
-            entry_type=DeviceEntryType.SERVICE,
-        )
+        self._attr_unique_id = f"{coordinator.config_entry.entry_id}_update"
+        self._attr_device_info = device_info(coordinator)
 
     @property
     def installed_version(self) -> str | None:
