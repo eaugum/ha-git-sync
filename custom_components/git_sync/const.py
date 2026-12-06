@@ -47,6 +47,8 @@ CYCLE_TIMEOUT = 300
 CHANGE_POLL_SECONDS = 15
 MAX_FETCH_DELAY = 3600
 AUTH_FAILURES_FOR_ISSUE = 3
+# A lock seen continuously for longer than this is reported as stale.
+STALE_LOCK_SECONDS = 600
 EVENT_PUSHED = "git_sync_pushed"
 EVENT_INSTALLED = "git_sync_installed"
 ALLOWED_URL_SCHEMES = ("https",)

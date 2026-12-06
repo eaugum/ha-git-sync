@@ -48,6 +48,7 @@ from .const import (
     EVENT_INSTALLED,
     EVENT_PUSHED,
     MAX_FETCH_DELAY,
+    STALE_LOCK_SECONDS,
     Status,
 )
 from .engine import (
@@ -230,6 +231,10 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         self._orphan: asyncio.Future[Any] | None = None
         self._allowlist_store = allowlist_store(hass, entry.entry_id)
         self._run_error: str | None = None
+        # When LockHeld started being seen continuously, and the error once
+        # that has lasted longer than STALE_LOCK_SECONDS.
+        self._locked_since: datetime | None = None
+        self._stale_lock_error: str | None = None
         self.data = GitSyncData(status=Status.IN_SYNC)
 
     @property
@@ -405,6 +410,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
             on_success=self._outgoing_done,
             on_failure=self._outgoing_failed,
             pushing=True,
+            locking=True,
         )
         return self._run_error
 
@@ -425,17 +431,23 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         result: InstallResult = await self._async_run(
             self._engine.install,
             dt_util.utcnow(),
-            on_success=self._network_op_done,
+            on_success=self._install_done,
             late=self._install_late,
             reraise=True,
+            locking=True,
         )
         await self._async_report_install(result)
         return result
 
     @callback
+    def _install_done(self, result: InstallResult) -> None:
+        """Install ran an outgoing sync first: report it like any other."""
+        self._outgoing_done(result.outgoing)
+
+    @callback
     def _install_late(self, result: InstallResult) -> None:
         """An install that timed out finished after all: report it now."""
-        self._network_op_done(result)
+        self._install_done(result)
         self._background(self._async_report_install(result), "install report")
 
     async def _async_report_install(self, result: InstallResult) -> None:
@@ -499,6 +511,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
             expected_tip,
             on_success=self._resolve_done,
             reraise=True,
+            locking=True,
         )
         return result.pushed
 
@@ -525,6 +538,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
             name,
             on_success=self._local_op_done,
             reraise=True,
+            locking=True,
         )
         return RestoreResult(changed, await self.async_sync_now())
 
@@ -537,8 +551,12 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         late: Callable[[Any], None] | None = None,
         pushing: bool = False,
         reraise: bool = False,
+        locking: bool = False,
     ) -> Any:
         """Run one engine call under the lock and timeout, then refresh.
+
+        `locking` marks calls that take the git index lock: if one finishes
+        without LockHeld, the lock was free and a stale-lock report clears.
 
         `on_failure` runs after the call raised (not when it was skipped).
         `late` handles the result of a call that finishes after timing out
@@ -571,12 +589,17 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
                 self._run_error = _LOCKED
                 if pushing:
                     self._retry_sync = True
+                if self._lock_seen():
+                    self.async_set_updated_data(await self._async_compute_data())
+                elif pushing:
                     self.data = before
                     self.async_update_listeners()
                 if reraise:
                     raise
                 return None
             except Exception as err:
+                if locking:
+                    self._lock_got()
                 self._run_error = self._record_error(err)
                 if on_failure is not None:
                     on_failure()
@@ -585,6 +608,8 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
                     raise
                 return None
             self._run_error = None
+            if locking:
+                self._lock_got()
             on_success(result)
             self.async_set_updated_data(await self._async_compute_data())
             return result
@@ -657,6 +682,30 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         else:
             self._op_error = message
         return message
+
+    @callback
+    def _lock_seen(self) -> bool:
+        """Track a continuously held index lock; True once it counts as stale."""
+        now = dt_util.utcnow()
+        if self._locked_since is None:
+            self._locked_since = now
+        if (now - self._locked_since).total_seconds() <= STALE_LOCK_SECONDS:
+            return False
+        path = Path(self.hass.config.config_dir) / ".git" / "index.lock"
+        self._stale_lock_error = (
+            f"{path} has existed for more than {STALE_LOCK_SECONDS // 60} minutes; "
+            "if no git command is running, delete it"
+        )
+        self._create_issue("stale_lock", {"path": str(path)})
+        return True
+
+    @callback
+    def _lock_got(self) -> None:
+        """An operation got the index lock: it is not stale (any more)."""
+        self._locked_since = None
+        if self._stale_lock_error is not None:
+            self._stale_lock_error = None
+            self._delete_issue("stale_lock")
 
     @callback
     def _local_op_done(self, _result: Any) -> None:
@@ -776,7 +825,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
             self._sync_conflict_issue(conflicts)
         self._sync_secret_issue()
 
-        error = error or self._push_error or self._op_error
+        error = error or self._stale_lock_error or self._push_error or self._op_error
         if self._findings:
             status = Status.BLOCKED_SECRET
         elif conflicts:

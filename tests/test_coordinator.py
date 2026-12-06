@@ -121,6 +121,37 @@ async def test_status_blocked_secret_and_issue_created(
     assert issue(hass, "secret", entry) is None
 
 
+async def test_denied_tracked_notice_only_after_the_commit(
+    hass, setup_entry, config_dir: Path
+) -> None:
+    def track_secrets() -> None:
+        from gitutil import AUTHOR
+
+        from custom_components.git_sync.gitrepo import LocalRepo
+
+        repo = LocalRepo.open(config_dir)
+        head = repo.head()
+        sha = repo.write_commit(
+            head, {"secrets.yaml": b"wifi: hunter2\n"}, [head], AUTHOR, "oops"
+        )
+        repo.set_ref(b"refs/heads/main", sha)
+        repo.dulwich_repo.close()
+        (config_dir / "automations.yaml").write_text(SECRET)
+
+    entry = await setup_entry(prepare=track_secrets)
+    coordinator = entry.runtime_data
+    await coordinator.async_sync_now()
+
+    assert coordinator.data.status is Status.BLOCKED_SECRET
+    assert issue(hass, "denied_tracked", entry) is None
+
+    (config_dir / "automations.yaml").write_text("[]\n")
+    await coordinator.async_sync_now()
+
+    assert coordinator.data.status is Status.IN_SYNC
+    assert issue(hass, "denied_tracked", entry) is not None
+
+
 async def test_status_conflict_and_issue_created(
     hass, setup_entry, config_dir: Path, bare_remote: Path
 ) -> None:
@@ -254,7 +285,7 @@ async def test_branch_switch_pauses_with_issue(
     assert remote_file(bare_remote, BRANCH, "automations.yaml") == b"- id: one\n"
 
 
-async def test_lock_held_skips_cycle(
+async def test_lock_held_skips_cycle_then_reports_stale_lock(
     hass, setup_entry, config_dir: Path, bare_remote: Path, freezer
 ) -> None:
     entry = await setup_entry()
@@ -266,14 +297,55 @@ async def test_lock_held_skips_cycle(
 
     await advance(hass, freezer, 75)
 
+    # A short-lived lock is normal: skipped quietly and retried.
     assert remote_tip(bare_remote, BRANCH) == before
     assert coordinator.data.status is Status.IN_SYNC
     assert coordinator.data.error is None
+    assert issue(hass, "stale_lock", entry) is None
+
+    await advance(hass, freezer, 540)  # 615 s after the edit, ~555 s locked
+
+    assert issue(hass, "stale_lock", entry) is None
+    assert coordinator.data.status is Status.IN_SYNC
+
+    await advance(hass, freezer, 90)  # locked for more than 600 s
+
+    assert coordinator.data.status is Status.ERROR
+    assert "index.lock" in coordinator.data.error
+    found = issue(hass, "stale_lock", entry)
+    assert found is not None
+    assert found.severity is ir.IssueSeverity.ERROR
+    assert not found.is_fixable
+    assert found.translation_placeholders["path"] == str(lock)
+    assert remote_tip(bare_remote, BRANCH) == before
 
     lock.unlink()
     await advance(hass, freezer, 15)
 
     assert remote_file(bare_remote, BRANCH, "automations.yaml") == b"- id: one\n"
+    assert issue(hass, "stale_lock", entry) is None
+    assert coordinator.data.status is Status.IN_SYNC
+    assert coordinator.data.error is None
+
+
+async def test_stale_lock_timer_resets_when_lock_is_got(
+    hass, setup_entry, config_dir: Path, freezer
+) -> None:
+    entry = await setup_entry()
+    coordinator = entry.runtime_data
+    lock = config_dir / ".git" / "index.lock"
+    lock.write_bytes(b"")
+    (config_dir / "automations.yaml").write_text("- id: one\n")
+    await advance(hass, freezer, 500)
+    lock.unlink()
+    await advance(hass, freezer, 15)  # a sync gets the lock
+    lock.write_bytes(b"")
+    (config_dir / "automations.yaml").write_text("- id: two\n")
+
+    await advance(hass, freezer, 500)  # locked again, but not for 600 s
+
+    assert issue(hass, "stale_lock", entry) is None
+    assert coordinator.data.status is Status.IN_SYNC
 
 
 async def test_engine_runs_in_executor(

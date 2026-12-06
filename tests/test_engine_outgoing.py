@@ -339,3 +339,81 @@ def test_last_scan_is_kept_when_the_remote_fails(
     with pytest.raises(GitSyncError):
         engine.outgoing_sync()
     assert engine.last_scan == ()
+
+
+def _watch_lock(monkeypatch, config_dir: Path) -> list[tuple[str, bool]]:
+    """Record whether `.git/index.lock` exists during each network call."""
+    seen: list[tuple[str, bool]] = []
+    lock = config_dir / ".git" / "index.lock"
+    for name in ("fetch", "push"):
+        real = getattr(engine_module.remote, name)
+
+        def spy(*args, _real=real, _name=name):
+            seen.append((_name, lock.exists()))
+            return _real(*args)
+
+        monkeypatch.setattr(engine_module.remote, name, spy)
+    return seen
+
+
+def _commit_by_hand(engine: SyncEngine, config_dir: Path) -> bytes:
+    """A terminal commit of a disk change: the next sync has nothing to commit."""
+    (config_dir / "automations.yaml").write_text("- id: one\n")
+    repo = engine.repo
+    head = repo.head()
+    sha = repo.write_commit(
+        head, {"automations.yaml": b"- id: one\n"}, [head], AUTHOR, "by hand"
+    )
+    repo.set_ref(b"refs/heads/main", sha)
+    return sha
+
+
+def test_network_io_runs_outside_the_index_lock(
+    engine: SyncEngine, config_dir: Path, monkeypatch
+) -> None:
+    sha = _commit_by_hand(engine, config_dir)
+    seen = _watch_lock(monkeypatch, config_dir)
+
+    result = engine.outgoing_sync()
+
+    assert result.committed is None
+    assert result.pushed == sha
+    assert seen == [("fetch", False), ("push", False)]
+
+
+def test_merge_push_runs_outside_the_index_lock(
+    engine: SyncEngine, config_dir: Path, bare_remote: Path, monkeypatch
+) -> None:
+    make_remote_commit(bare_remote, BRANCH, {"scenes.yaml": b"[]\n"})
+    _commit_by_hand(engine, config_dir)
+    seen = _watch_lock(monkeypatch, config_dir)
+
+    result = engine.outgoing_sync()
+
+    assert result.committed is None
+    assert result.pushed is not None
+    assert seen == [("fetch", False), ("push", False)]
+
+
+def test_denied_tracked_reported_only_when_committed(
+    engine: SyncEngine, config_dir: Path
+) -> None:
+    repo = engine.repo
+    head = repo.head()
+    sha = repo.write_commit(
+        head, {"secrets.yaml": b"wifi: hunter2\n"}, [head], AUTHOR, "oops"
+    )
+    repo.set_ref(b"refs/heads/main", sha)
+    (config_dir / "automations.yaml").write_text(SECRET)
+
+    blocked = engine.outgoing_sync()
+
+    assert blocked.findings
+    assert blocked.committed is None
+    assert blocked.denied_tracked == ()
+
+    (config_dir / "automations.yaml").write_text("[]\n")
+    done = engine.outgoing_sync()
+
+    assert done.committed is not None
+    assert done.denied_tracked == ("secrets.yaml",)

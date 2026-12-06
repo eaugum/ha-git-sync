@@ -134,3 +134,76 @@ def test_resolve_with_current_expected_tip_pushes(
     sha = engine.resolve_conflicts({"automations.yaml": "ours"}, expected_tip=shown)
 
     assert remote_tip(bare_remote, BRANCH) == sha
+
+
+def test_resolve_network_io_runs_outside_the_index_lock(
+    engine: SyncEngine, bare_remote: Path, config_dir: Path, monkeypatch
+) -> None:
+    from custom_components.git_sync import engine as engine_module
+
+    _diverge(engine, bare_remote, config_dir)
+    seen: list[tuple[str, bool]] = []
+    lock = config_dir / ".git" / "index.lock"
+    for name in ("fetch", "push"):
+        real = getattr(engine_module.remote, name)
+
+        def spy(*args, _real=real, _name=name):
+            seen.append((_name, lock.exists()))
+            return _real(*args)
+
+        monkeypatch.setattr(engine_module.remote, name, spy)
+
+    engine.resolve_conflicts({"automations.yaml": "ours"})
+
+    assert seen == [("fetch", False), ("push", False)]
+
+
+def test_resolve_lock_held_raises(
+    engine: SyncEngine, bare_remote: Path, config_dir: Path
+) -> None:
+    from custom_components.git_sync.errors import LockHeld
+
+    _diverge(engine, bare_remote, config_dir)
+    (config_dir / ".git" / "index.lock").write_bytes(b"")
+
+    with pytest.raises(LockHeld):
+        engine.resolve_conflicts({"automations.yaml": "ours"})
+
+
+def test_ancestry_and_merge_are_memoised(
+    engine: SyncEngine, bare_remote: Path, config_dir: Path, monkeypatch
+) -> None:
+    from custom_components.git_sync import engine as engine_module
+
+    _diverge(engine, bare_remote, config_dir)
+    engine = SyncEngine(config_dir, engine.cfg)  # a cold memo
+    calls: list[str] = []
+    for name in ("relation", "merge"):
+        real = getattr(engine_module, name)
+
+        def spy(*args, _real=real, _name=name):
+            calls.append(_name)
+            return _real(*args)
+
+        monkeypatch.setattr(engine_module, name, spy)
+
+    first = engine.conflicts()
+    for _ in range(3):
+        assert engine.conflicts() == first
+        assert engine.incoming() is None
+
+    assert calls == ["relation", "merge"]
+
+    # A new remote tip is a new key: computed again.
+    make_remote_commit(bare_remote, BRANCH, {"scenes.yaml": b"[]\n"})
+    engine.fetch()
+    engine.conflicts()
+    assert calls == ["relation", "merge", "relation", "merge"]
+
+
+def test_memo_stays_bounded(engine: SyncEngine) -> None:
+    from custom_components.git_sync.engine import MEMO_SIZE
+
+    for i in range(MEMO_SIZE * 3):
+        engine._remember(("x", b"%d" % i), i)
+    assert len(engine._memo) <= MEMO_SIZE

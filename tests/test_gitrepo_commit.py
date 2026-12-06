@@ -231,3 +231,32 @@ def test_commit_uses_provided_contents_without_rereading(tmp_path: Path) -> None
     with open(repo.root / ".git" / "index", "rb") as f:
         index = read_index_dict(f)
     assert index[b"a.yaml"].sha == Blob.from_string(b"a: 2\n").id
+
+
+def test_commit_refuses_when_branch_moved_meanwhile(tmp_path: Path) -> None:
+    """A branch moved by someone else during the commit is never overwritten."""
+    import pytest
+
+    from custom_components.git_sync.errors import GitSyncError
+
+    repo = LocalRepo.init(tmp_path / "r", "main")
+    _seed(repo, {"a.yaml": (b"a: 1\n", 0o100644)})
+    (repo.root / "a.yaml").write_bytes(b"a: 2\n")
+    status = repo.status(_scope())
+    original_write = repo.write_commit
+    moved: list[bytes] = []
+
+    def write_then_move(*args, **kwargs):
+        sha = original_write(*args, **kwargs)
+        # e.g. `git reset --soft` / `git update-ref` from a terminal
+        other = original_write(None, {"x.yaml": b"x\n"}, [], AUTHOR, "elsewhere")
+        repo._repo.refs[b"refs/heads/main"] = other
+        moved.append(other)
+        return sha
+
+    repo.write_commit = write_then_move  # type: ignore[method-assign]
+    with pytest.raises(GitSyncError), repo.lock() as lock:
+        repo.commit_worktree(_scope(), status, AUTHOR, lock)
+
+    assert repo._repo.refs[b"refs/heads/main"] == moved[0]
+    assert not (repo.root / ".git" / "index.lock").exists()

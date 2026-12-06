@@ -32,6 +32,10 @@ class RemoteChanged(GitSyncError):
     """The remote branch moved after a first-sync plan was made."""
 
 
+class LocalChangesPending(GitSyncError):
+    """Files an operation would overwrite have local changes not yet synced."""
+
+
 class BranchMismatch(GitSyncError):
     """The local repository is not on the configured branch."""
 

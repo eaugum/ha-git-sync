@@ -68,6 +68,7 @@
       "push_rejected": "The remote refused the push. The branch may be protected; Git Sync never force-pushes.",
       "lock_held": "Another git process holds the repository lock (.git/index.lock). Wait for it to finish and submit again.",
       "unknown": "Unexpected error; see the log for details.",
+      "timeout": "The operation did not finish within 5 minutes. It may still complete in the background; submit again to review the current state.",
       "token_required": "The host changed: enter the access token for the new host. The stored token is never sent to a different host."
     },
     "abort": {
@@ -147,6 +148,10 @@
     "branch_mismatch": {
       "title": "Git Sync is paused: wrong branch checked out",
       "description": "The repository in the configuration folder is on {found}, but Git Sync is configured for `{expected}`. Git Sync never switches branches, so it is paused. Check out `{expected}` again; syncing resumes on the next cycle."
+    },
+    "stale_lock": {
+      "title": "Git Sync is blocked by a stale git lock",
+      "description": "The file `.git/index.lock` has existed for more than 10 minutes, so Git Sync cannot commit or install:\n\n`{path}`\n\nGit creates this file while a command runs and deletes it when the command ends. If no git command is running (for example one that crashed or was interrupted), delete the file at the path above, for example with `rm {path}` in a terminal. This issue clears on the next sync that gets the lock."
     },
     "denied_tracked": {
       "title": "Git Sync: protected files were tracked in git",

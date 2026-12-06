@@ -6,18 +6,19 @@ import difflib
 import logging
 import os
 import stat
+import threading
 from collections import Counter
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Literal
 
 from dulwich.ignore import IgnoreFilterManager
 from dulwich.index import IndexEntry, index_entry_from_stat
-from dulwich.object_store import iter_tree_contents
-from dulwich.objects import Blob
+from dulwich.object_store import commit_tree_changes, iter_tree_contents
+from dulwich.objects import Blob, Tree
 from dulwich.repo import MemoryRepo
 from dulwich.walk import Walker
 
@@ -25,12 +26,13 @@ from . import backups, remote
 from .errors import (
     ConflictsOpen,
     GitSyncError,
+    LocalChangesPending,
     PushRejected,
     RemoteChanged,
     SecretsFound,
 )
-from .gitrepo import LocalRepo
-from .merge import Choice, Conflict, Relation, merge, relation, resolve
+from .gitrepo import IndexLock, LocalRepo
+from .merge import Choice, Conflict, MergeResult, Relation, merge, relation, resolve
 from .remote import RemoteConfig
 from .scope import Scope, is_denied
 from .secret_scan import SecretFinding, filter_allowed, scan_file
@@ -44,9 +46,12 @@ MAX_INCOMING_COMMITS = 50
 _GITLINK = 0o160000
 _SYMLINK = 0o120000
 _EXECUTABLE = 0o100755
+_REGULAR = 0o100644
 # Above this many line pairs, line counts use a linear approximation.
 _EXACT_DIFF_LIMIT = 4_000_000
 MERGE_MESSAGE = "Merge remote changes into Home Assistant"
+# Memoised relation()/merge() results kept before the memo is cleared.
+MEMO_SIZE = 8
 
 
 @dataclass(frozen=True)
@@ -116,12 +121,13 @@ class Incoming:
 
 @dataclass(frozen=True)
 class InstallResult:
-    """What one Install did."""
+    """What one Install did; `outgoing` is the outgoing sync it ran first."""
 
     old: bytes
     new: bytes
     files: tuple[str, ...]
     backup: str | None
+    outgoing: OutgoingResult = field(default_factory=OutgoingResult, compare=False)
 
 
 class FirstSyncKind(Enum):
@@ -139,6 +145,8 @@ class FirstSyncPlan:
     `will_change` is the in-scope diff from the remote tree to the working
     tree: what Home Assistant's state will overwrite on the branch.
     `denied_tracked` are deny-listed paths the first HA commit will drop.
+    `local_history` is True if the local branch already has commits; with an
+    empty remote, those stay local and a fresh root commit is pushed.
     """
 
     kind: FirstSyncKind
@@ -146,6 +154,7 @@ class FirstSyncPlan:
     will_change: tuple[FileChange, ...]
     denied_tracked: tuple[str, ...]
     new_repo: bool
+    local_history: bool = False
 
 
 def _decode(data: bytes) -> str | None:
@@ -237,6 +246,11 @@ class SyncEngine:
         self._local: LocalRepo | None = None
         # The findings of the last outgoing sync's scan (see outgoing_sync).
         self.last_scan: tuple[SecretFinding, ...] | None = None
+        # relation() and merge() results by commit pair: commits are
+        # immutable, so a result never goes stale. Guarded by a lock because
+        # the repair flow reads conflicts() outside the coordinator's lock.
+        self._memo: dict[tuple[str, bytes, bytes], object] = {}
+        self._memo_lock = threading.Lock()
 
     @property
     def repo(self) -> LocalRepo:
@@ -250,6 +264,33 @@ class SyncEngine:
                 raise GitSyncError(f"no git repository at {self.root}")
             self._local = LocalRepo.open(self.root)
         return self._local
+
+    def _remember[T](self, key: tuple[str, bytes, bytes], value: T) -> T:
+        with self._memo_lock:
+            if len(self._memo) >= MEMO_SIZE:
+                self._memo.clear()
+            self._memo[key] = value
+        return value
+
+    def _recall(self, key: tuple[str, bytes, bytes]) -> object | None:
+        with self._memo_lock:
+            return self._memo.get(key)
+
+    def _relation(self, local: bytes | None, tip: bytes | None) -> Relation:
+        """`relation()`, memoised for a pair of commits."""
+        if local is None or tip is None:
+            return relation(self._repo, local, tip)
+        key = ("relation", local, tip)
+        if isinstance(hit := self._recall(key), Relation):
+            return hit
+        return self._remember(key, relation(self._repo, local, tip))
+
+    def _merge(self, local: bytes, tip: bytes) -> MergeResult:
+        """`merge()`, memoised; the merged tree is already in the object store."""
+        key = ("merge", local, tip)
+        if isinstance(hit := self._recall(key), MergeResult):
+            return hit
+        return self._remember(key, merge(self._repo, local, tip))
 
     def _scope(
         self,
@@ -298,7 +339,7 @@ class SyncEngine:
 
     @staticmethod
     def _scan(
-        contents: dict[str, tuple[os.stat_result, bytes] | None],
+        contents: Mapping[str, tuple[os.stat_result, bytes] | None],
         allowlist: frozenset[tuple[str, str]],
     ) -> list[SecretFinding]:
         findings: list[SecretFinding] = []
@@ -320,11 +361,15 @@ class SyncEngine:
         cfg = self.cfg
         repo = self._repo
         self.last_scan = None
+        # The index lock covers only the commit step. Fetching, merging and
+        # pushing touch neither the index nor the working tree, and the
+        # branch never moves after this point, so a slow remote cannot hold
+        # the lock against other git users.
         with repo.lock() as lock:
             repo.ensure_branch(cfg.remote.branch)
             scope = self._scope()
             status = repo.status(scope)
-            result = OutgoingResult(denied_tracked=status.denied_tracked)
+            result = OutgoingResult()
             if status.changed or status.denied_tracked:
                 # Read once: the bytes committed are exactly the bytes scanned.
                 contents = {
@@ -342,34 +387,35 @@ class SyncEngine:
                     result.files = tuple(
                         sorted({*status.changed, *status.denied_tracked})
                     )
-
-            self.last_scan = ()
+                    result.denied_tracked = status.denied_tracked
             local = repo.head()
-            result.remote_tip = tip = remote.fetch(repo, cfg.remote)
-            match relation(repo, local, tip):
-                case Relation.SAME | Relation.LOCAL_BEHIND:
-                    pass
-                case Relation.REMOTE_MISSING if local is None:
-                    pass  # both sides empty: nothing to push
-                case Relation.REMOTE_MISSING | Relation.REMOTE_BEHIND:
-                    remote.push(repo, cfg.remote, local)
-                    self._record_pushed(local)
-                    result.pushed = local
-                case Relation.DIVERGED:
-                    merged = merge(repo, local, tip)
-                    if merged.conflicts:
-                        result.conflicts = merged.conflicts
-                    else:
-                        sha = repo.write_tree_commit(
-                            merged.tree, [local, tip], cfg.author, MERGE_MESSAGE
-                        )
-                        remote.push(repo, cfg.remote, sha)
-                        self._record_pushed(sha)
-                        repo.set_ref(MERGED_REF, sha)
-                        result.pushed = sha
-                case Relation.UNRELATED:
-                    raise PushRejected("remote history is unrelated")
-            return result
+
+        self.last_scan = ()
+        result.remote_tip = tip = remote.fetch(repo, cfg.remote)
+        match self._relation(local, tip):
+            case Relation.SAME | Relation.LOCAL_BEHIND:
+                pass
+            case Relation.REMOTE_MISSING if local is None:
+                pass  # both sides empty: nothing to push
+            case Relation.REMOTE_MISSING | Relation.REMOTE_BEHIND:
+                remote.push(repo, cfg.remote, local)
+                self._record_pushed(local)
+                result.pushed = local
+            case Relation.DIVERGED:
+                merged = self._merge(local, tip)
+                if merged.conflicts:
+                    result.conflicts = merged.conflicts
+                else:
+                    sha = repo.write_tree_commit(
+                        merged.tree, [local, tip], cfg.author, MERGE_MESSAGE
+                    )
+                    remote.push(repo, cfg.remote, sha)
+                    self._record_pushed(sha)
+                    repo.set_ref(MERGED_REF, sha)
+                    result.pushed = sha
+            case Relation.UNRELATED:
+                raise PushRejected("remote history is unrelated")
+        return result
 
     def _entries(self, commit: bytes) -> dict[str, tuple[int, bytes]]:
         store = self._repo.dulwich_repo.object_store
@@ -385,7 +431,7 @@ class SyncEngine:
         tip = repo.get_ref(REMOTE_REF_PREFIX + self.cfg.remote.branch.encode())
         if head is None or tip is None:
             return None
-        if relation(repo, head, tip) is not Relation.LOCAL_BEHIND:
+        if self._relation(head, tip) is not Relation.LOCAL_BEHIND:
             return None
         dul = repo.dulwich_repo
         store = dul.object_store
@@ -461,8 +507,7 @@ class SyncEngine:
                 if not scope.matches(path):
                     raise GitSyncError(f"{path!r} is outside the sync scope")
                 backups.check_path(root, path)
-            dirty = sorted(changes.keys() & set(repo.status(scope).changed))
-            if dirty:
+            if dirty := self._dirty(changes, scope):
                 raise GitSyncError(
                     f"local changes appeared during install: {', '.join(dirty)}"
                 )
@@ -492,7 +537,9 @@ class SyncEngine:
         except (OSError, GitSyncError) as err:
             # The install itself is complete; old backups are only kept longer.
             _LOGGER.warning("Could not prune old install backups: %s", err)
-        return InstallResult(inc.installed, inc.latest, tuple(sorted(changes)), backup)
+        return InstallResult(
+            inc.installed, inc.latest, tuple(sorted(changes)), backup, outgoing=out
+        )
 
     def _index_for(self, commit: bytes, scope: Scope) -> dict[bytes, IndexEntry]:
         """Index entries for a commit's whole tree.
@@ -533,14 +580,28 @@ class SyncEngine:
             return None
         return index_entry_from_stat(st, sha, mode)
 
+    def _dirty(self, paths: Iterable[str], scope: Scope) -> list[str]:
+        """The sorted `paths` whose disk content differs from HEAD (in scope)."""
+        return sorted(set(paths) & set(self._repo.status(scope).changed))
+
     def restore_backup(self, name: str | None) -> list[str]:
         """Restore a backup (the latest by default); return the changed paths.
 
-        Holds the index lock while writing, and refuses the whole backup if
-        any of its paths is outside the sync scope.
+        Holds the index lock while checking and writing. Refuses the whole
+        backup if any of its paths is outside the sync scope, or has local
+        changes that are not committed yet (they would be lost).
         """
         with self._repo.lock():
-            return backups.restore(self.root, name, self._scope().matches)
+            scope = self._scope()
+            paths = [rel for rel, _ in backups.manifest_files(self.root, name)]
+            for rel in paths:
+                if not scope.matches(rel):
+                    raise GitSyncError(f"{rel!r} is outside the sync scope")
+            if dirty := self._dirty(paths, scope):
+                raise LocalChangesPending(
+                    f"local changes not yet synced: {', '.join(dirty)}"
+                )
+            return backups.restore(self.root, name, scope.matches)
 
     # -- first sync -----------------------------------------------------------
 
@@ -594,14 +655,19 @@ class SyncEngine:
             )
 
         denied = tuple(sorted(p for p in repo.tree_files(parent, None) if is_denied(p)))
-        return FirstSyncPlan(kind, tip, tuple(changes), denied, new_repo)
+        return FirstSyncPlan(
+            kind, tip, tuple(changes), denied, new_repo, local_history=head is not None
+        )
 
     def apply_first_sync(self, plan: FirstSyncPlan) -> OutgoingResult:
         """Make Home Assistant's state the branch tip and push it.
 
         Never writes to the working tree. For unrelated histories the branch
-        is re-pointed at the remote tip (the old HEAD is kept as
-        `refs/git_sync/pre-adopt`), so the first HA commit builds on it.
+        is re-pointed at the remote tip, so the first HA commit builds on it.
+        For an empty remote and an existing local history, the branch is
+        re-pointed at a fresh root commit of the in-scope files instead, so
+        no earlier (unscanned) local commit is ever pushed. Either way the
+        old local HEAD is kept as `refs/git_sync/pre-adopt` (see _keep_pre_adopt).
         """
         cfg = self.cfg
         stale = RemoteChanged("remote changed, review again")
@@ -613,19 +679,115 @@ class SyncEngine:
         tip = remote.fetch(repo, cfg.remote)
         if tip != plan.remote_tip:
             raise stale
+        branch_ref = b"refs/heads/" + cfg.remote.branch.encode()
         if plan.kind is FirstSyncKind.UNRELATED and tip is not None:
-            branch_ref = b"refs/heads/" + cfg.remote.branch.encode()
             with repo.lock() as lock:
                 repo.ensure_branch(cfg.remote.branch)
                 head = repo.head()
                 if head is not None:
-                    if relation(repo, head, tip) is not Relation.UNRELATED:
+                    if self._relation(head, tip) is not Relation.UNRELATED:
                         raise stale
-                    repo.set_ref(PRE_ADOPT_REF, head)
+                    self._keep_pre_adopt(head)
                 repo.update_ref(branch_ref, head, tip)
                 lock.entries = self._index_for(tip, self._scope())
                 lock.commit()
+        elif tip is None:
+            with repo.lock() as lock:
+                repo.ensure_branch(cfg.remote.branch)
+                head = repo.head()
+                result = None if head is None else self._adopt_root(head, lock)
+            if result is not None:
+                if result.pushed is None and not result.findings:
+                    remote.push(repo, cfg.remote, result.committed)
+                    self._record_pushed(result.committed)
+                    result.pushed = result.committed
+                return result
         return self.outgoing_sync()
+
+    def _adopt_root(self, head: bytes, lock: IndexLock) -> OutgoingResult:
+        """Point the branch at a new root commit of the in-scope working state.
+
+        The tree is built like a normal commit's (scope, deny list, nothing
+        under a gitlink; gitlinks and file modes are kept from `head`) and the
+        bytes committed are exactly the bytes scanned. Findings leave every
+        ref and the index untouched. Runs under the index lock.
+        """
+        cfg = self.cfg
+        repo = self._repo
+        store = repo.dulwich_repo.object_store
+        scope = self._scope()
+        old = {
+            e.path.decode(): (e.mode, e.sha)
+            for e in iter_tree_contents(store, store[head].tree)
+        }
+        gitlinks = {p for p, (mode, _) in old.items() if mode == _GITLINK}
+        contents: dict[str, tuple[os.stat_result, bytes]] = {}
+        for rel in scope.iter_files(self.root):
+            if not any(rel.startswith(g + "/") for g in gitlinks):
+                if (read := repo.read_file(rel)) is not None:
+                    contents[rel] = read
+        self.last_scan = None
+        if cfg.secret_scan:
+            findings = tuple(self._scan(contents, cfg.allowlist))
+            self.last_scan = findings
+            if findings:
+                return OutgoingResult(findings=findings)
+        self.last_scan = ()
+
+        changes: list[tuple[bytes, int, bytes]] = [
+            (path.encode(), mode, sha)
+            for path, (mode, sha) in old.items()
+            if path in gitlinks
+        ]
+        for rel, (_, data) in contents.items():
+            blob = Blob.from_string(data)
+            store.add_object(blob)
+            mode = _EXECUTABLE if old.get(rel, (0,))[0] == _EXECUTABLE else _REGULAR
+            changes.append((rel.encode(), mode, blob.id))
+        empty = Tree()
+        store.add_object(empty)
+        tree = commit_tree_changes(store, empty.id, sorted(changes))
+        files = tuple(sorted(contents))
+        body = "".join(f"A {p}\n" for p in files)
+        message = f"Home Assistant: {len(files)} files (first sync)\n\n{body}"
+        old_head = store[head]
+        if (
+            not old_head.parents
+            and old_head.tree == tree
+            and old_head.author == cfg.author.encode()
+            and old_head.message == message.encode()
+        ):
+            # HEAD is this very root, from a first sync whose push failed:
+            # its tree is exactly what was just scanned, so push it as it is.
+            return OutgoingResult(committed=head, files=files)
+        root = repo.write_tree_commit(tree, [], cfg.author, message)
+
+        self._keep_pre_adopt(head)
+        repo.update_ref(b"refs/heads/" + cfg.remote.branch.encode(), head, root)
+        lock.entries = self._index_for(root, scope)
+        lock.commit()
+        denied = tuple(sorted(p for p in old if is_denied(p)))
+        return OutgoingResult(committed=root, files=files, denied_tracked=denied)
+
+    def _keep_pre_adopt(self, head: bytes) -> None:
+        """Keep the replaced local history; never overwrite an earlier one.
+
+        If `refs/git_sync/pre-adopt` already points elsewhere, the history is
+        kept as `refs/git_sync/pre-adopt-<UTC yyyymmddHHMMSS>` instead.
+        """
+        repo = self._repo
+        current = repo.get_ref(PRE_ADOPT_REF)
+        if current == head:
+            return
+        if current is None:
+            repo.set_ref(PRE_ADOPT_REF, head)
+            return
+        name = PRE_ADOPT_REF + datetime.now(UTC).strftime("-%Y%m%d%H%M%S").encode()
+        candidate, n = name, 1
+        while (existing := repo.get_ref(candidate)) is not None and existing != head:
+            n += 1
+            candidate = name + b"-%d" % n
+        repo.set_ref(candidate, head)
 
     # -- conflicts ------------------------------------------------------------
 
@@ -636,9 +798,9 @@ class SyncEngine:
         tip = repo.get_ref(REMOTE_REF_PREFIX + self.cfg.remote.branch.encode())
         if head is None or tip is None:
             return ()
-        if relation(repo, head, tip) is not Relation.DIVERGED:
+        if self._relation(head, tip) is not Relation.DIVERGED:
             return ()
-        return merge(repo, head, tip).conflicts
+        return self._merge(head, tip).conflicts
 
     def resolve_conflicts(
         self, choices: Mapping[str, Choice], expected_tip: bytes | None = None
@@ -653,19 +815,21 @@ class SyncEngine:
         """
         cfg = self.cfg
         repo = self._repo
+        # The lock only guards reading the branch: nothing below touches the
+        # index, HEAD or the working tree, so the network I/O runs without it.
         with repo.lock():
             repo.ensure_branch(cfg.remote.branch)
             head = repo.head()
-            if head is None:
-                raise GitSyncError("nothing to resolve: the branch has no commits")
-            tip = remote.fetch(repo, cfg.remote)
-            if expected_tip is not None and tip != expected_tip:
-                raise RemoteChanged("the remote branch changed, review again")
-            if relation(repo, head, tip) is not Relation.DIVERGED:
-                return head
-            tree = resolve(repo, merge(repo, head, tip), choices)
-            sha = repo.write_tree_commit(tree, [head, tip], cfg.author, MERGE_MESSAGE)
-            remote.push(repo, cfg.remote, sha)
-            self._record_pushed(sha)
-            repo.set_ref(MERGED_REF, sha)
-            return sha
+        if head is None:
+            raise GitSyncError("nothing to resolve: the branch has no commits")
+        tip = remote.fetch(repo, cfg.remote)
+        if expected_tip is not None and tip != expected_tip:
+            raise RemoteChanged("the remote branch changed, review again")
+        if self._relation(head, tip) is not Relation.DIVERGED:
+            return head
+        tree = resolve(repo, self._merge(head, tip), choices)
+        sha = repo.write_tree_commit(tree, [head, tip], cfg.author, MERGE_MESSAGE)
+        remote.push(repo, cfg.remote, sha)
+        self._record_pushed(sha)
+        repo.set_ref(MERGED_REF, sha)
+        return sha

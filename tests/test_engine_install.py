@@ -21,6 +21,7 @@ from custom_components.git_sync.engine import InstallResult, OutgoingResult, Syn
 from custom_components.git_sync.errors import (
     ConflictsOpen,
     GitSyncError,
+    LocalChangesPending,
     LockHeld,
     SecretsFound,
 )
@@ -402,6 +403,7 @@ def test_restore_refuses_out_of_scope_path(
 def test_restore_takes_the_index_lock(engine: SyncEngine, config_dir: Path) -> None:
     name = backups.create(config_dir, ["automations.yaml"], "a" * 40, "b" * 40, NOW)
     (config_dir / "automations.yaml").write_bytes(b"- id: changed\n")
+    engine.outgoing_sync()
     lock = config_dir / ".git" / "index.lock"
     lock.write_bytes(b"")
 
@@ -413,3 +415,34 @@ def test_restore_takes_the_index_lock(engine: SyncEngine, config_dir: Path) -> N
     assert engine.restore_backup(name) == ["automations.yaml"]
     assert (config_dir / "automations.yaml").read_bytes() == b"[]\n"
     assert not lock.exists()
+
+
+def test_restore_refuses_to_overwrite_unsynced_local_edit(
+    engine: SyncEngine, config_dir: Path, bare_remote: Path
+) -> None:
+    make_remote_commit(bare_remote, BRANCH, {"automations.yaml": b"- id: remote\n"})
+    engine.fetch()
+    engine.install(NOW)
+    (config_dir / "automations.yaml").write_bytes(b"- id: user edit\n")
+
+    with pytest.raises(LocalChangesPending) as err:
+        engine.restore_backup(None)
+
+    assert str(err.value) == "local changes not yet synced: automations.yaml"
+    assert (config_dir / "automations.yaml").read_bytes() == b"- id: user edit\n"
+    assert not (config_dir / ".git" / "index.lock").exists()
+
+    engine.outgoing_sync()
+    assert engine.restore_backup(None) == ["automations.yaml"]
+    assert (config_dir / "automations.yaml").read_bytes() == b"[]\n"
+
+
+def test_restore_ignores_unsynced_edits_outside_the_backup(
+    engine: SyncEngine, config_dir: Path, bare_remote: Path
+) -> None:
+    make_remote_commit(bare_remote, BRANCH, {"automations.yaml": b"- id: remote\n"})
+    engine.fetch()
+    engine.install(NOW)
+    (config_dir / "configuration.yaml").write_bytes(b"homeassistant: {}\n")
+
+    assert engine.restore_backup(None) == ["automations.yaml"]

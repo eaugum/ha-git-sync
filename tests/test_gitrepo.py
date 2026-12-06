@@ -214,3 +214,35 @@ def test_unreadable_tracked_file_is_not_a_deletion(config_dir: Path) -> None:
             repo.status(_scope())
     finally:
         path.chmod(0o644)
+
+
+def test_read_file_returns_regular_files_only(config_dir: Path) -> None:
+    repo = LocalRepo.init(config_dir, "main")
+    (config_dir / "target.txt").write_text("api_key: abcdef123456\n")
+    (config_dir / "link.yaml").symlink_to(config_dir / "target.txt")
+    os.mkfifo(config_dir / "pipe.yaml")
+
+    read = repo.read_file("automations.yaml")
+    assert read is not None and read[1] == b"[]\n"
+    assert repo.read_file("link.yaml") is None
+    assert repo.read_file("pipe.yaml") is None  # never blocks on the FIFO
+    assert repo.read_file("missing.yaml") is None
+
+
+def test_file_replaced_by_symlink_after_status_is_not_committed(
+    config_dir: Path,
+) -> None:
+    repo = LocalRepo.init(config_dir, "main")
+    scope = Scope.for_repo(config_dir, DEFAULT_INCLUDE, ())
+    with repo.lock() as lock:
+        repo.commit_worktree(scope, repo.status(scope), "A <a@b>", lock)
+    (config_dir / "automations.yaml").write_text("- id: new\n")
+    status = repo.status(scope)
+    (config_dir / "outside.txt").write_text("not for the repo\n")
+    (config_dir / "automations.yaml").unlink()
+    (config_dir / "automations.yaml").symlink_to(config_dir / "outside.txt")
+
+    with repo.lock() as lock:
+        sha = repo.commit_worktree(scope, status, "A <a@b>", lock)
+
+    assert "automations.yaml" not in repo.tree_files(sha, None)
