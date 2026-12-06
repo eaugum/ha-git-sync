@@ -419,6 +419,8 @@ class LocalRepo:
             lock.entries[key] = index_entry_from_stat(
                 stats[rel], Blob.from_string(data).id, mode
             )
-        self.set_ref(_HEADS + branch.encode(), sha)
+        # Compare-and-swap: a branch moved meanwhile (terminal git) is never
+        # overwritten; the index is then left untouched.
+        self.update_ref(_HEADS + branch.encode(), parent, sha)
         lock.commit()
         return sha
