@@ -198,8 +198,8 @@
       "description": "The remote for {repo} refused the push to branch `{branch}`: {error}\n\nThe branch may be protected, or its history was rewritten (force-pushed). Git Sync never force-pushes. Make the remote branch accept a fast-forward from Home Assistant's history again; this issue clears after the next successful sync."
     },
     "branch_mismatch": {
-      "title": "Git Sync is paused: wrong branch checked out",
-      "description": "The repository in the configuration folder is on {found}, but Git Sync is configured for `{expected}`. Git Sync never switches branches, so it is paused. Check out `{expected}` again; syncing resumes on the next cycle."
+      "title": "Git Sync has stopped syncing: wrong branch checked out",
+      "description": "The repository in the configuration folder is on {found}, but Git Sync is configured for `{expected}`. Git Sync never switches branches, so it has stopped syncing. Check out `{expected}` again; syncing resumes on the next cycle."
     },
     "stale_lock": {
       "title": "Git Sync is blocked by a stale git lock",

@@ -332,7 +332,9 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
             )
             self._background(self.async_refresh(), "refresh after pause")
             return
-        self.async_update_listeners()
+        # Drop the paused status first: a sync that is skipped (index lock
+        # held) restores the data from before it, which must not say paused.
+        await self.async_refresh()
         try:
             await self.async_sync_now()
         finally:
@@ -356,8 +358,12 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
             self.config_entry.data.get(CONF_FIRST_PUSH)
         )
         self._last_fetch = _parse_time(stored.get("last_fetch"))
+        # A paused entry shows paused from the start, not in_sync first.
         self.data = replace(
-            self.data, last_push=self._last_push, last_fetch=self._last_fetch
+            self.data,
+            status=Status.PAUSED if self._paused else self.data.status,
+            last_push=self._last_push,
+            last_fetch=self._last_fetch,
         )
 
     def _state_data(self) -> dict[str, Any]:
@@ -466,13 +472,16 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
 
     @callback
     def _poll_due(self, _now: datetime) -> None:
-        if self._paused:
-            return
+        # Also while paused: the poll only reads, and it schedules no sync
+        # while paused (`_schedule_debounced_sync` is gated).
         self._background(self._async_poll(), "change poll")
 
     @callback
     def _scan_due(self, _now: datetime) -> None:
         if self._paused:
+            # Only the read-only refresh, so a branch or HEAD change made in
+            # a terminal still shows up.
+            self._background(self.async_refresh(), "fallback refresh")
             return
         self._background(self.async_sync_now(), "fallback scan")
 
@@ -529,7 +538,10 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         )
 
     async def _async_poll(self) -> None:
-        """Compare the in-scope snapshot with the last one (read-only)."""
+        """Compare the in-scope snapshot with the last one; refresh on a change.
+
+        Read-only: it runs while paused too, but then schedules no sync.
+        """
         if self._polling or self._stopped:
             return
         self._polling = True
@@ -550,6 +562,8 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         if previous is not None and snapshot != previous:
             self._retry_sync = False
             self._schedule_debounced_sync()
+            # Keep the sensors (pending changes) current until the sync runs.
+            await self.async_refresh()
         elif self._retry_sync and not self._paused:
             self._retry_sync = False
             self._background(self.async_sync_now(), "retried sync")
@@ -1005,7 +1019,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
                 found = "a detached HEAD" if state.branch is None else state.branch
                 error = (
                     f"the repository is on {found}, not {self._branch}; "
-                    "Git Sync is paused"
+                    "Git Sync has stopped syncing"
                 )
                 self._create_issue(
                     "branch_mismatch",

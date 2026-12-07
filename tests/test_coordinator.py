@@ -252,7 +252,7 @@ async def test_fetch_backoff_doubles_and_resets(
     assert coordinator.data.status is Status.IN_SYNC
 
 
-async def test_branch_switch_pauses_with_issue(
+async def test_branch_switch_stops_syncing_with_issue(
     hass, setup_entry, config_dir: Path, bare_remote: Path
 ) -> None:
     entry = await setup_entry()
@@ -270,6 +270,7 @@ async def test_branch_switch_pauses_with_issue(
 
     assert coordinator.data.status is Status.ERROR
     assert "other" in coordinator.data.error
+    assert "paused" not in coordinator.data.error
     assert remote_tip(bare_remote, BRANCH) == before
     assert issue(hass, "branch_mismatch", entry) is not None
 

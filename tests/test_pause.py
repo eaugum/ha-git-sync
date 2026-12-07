@@ -12,6 +12,7 @@ import pytest
 from dulwich.repo import Repo
 from gitutil import BRANCH, make_remote_commit, remote_file, remote_tip
 from homeassistant.components.repairs import repairs_flow_manager
+from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
@@ -20,6 +21,7 @@ from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 from custom_components.git_sync.const import DOMAIN, Status
 from custom_components.git_sync.engine import REMOTE_REF_PREFIX, SyncEngine
+from custom_components.git_sync.errors import LockHeld
 
 SWITCH = "switch.git_sync_remote_paused"
 STATUS = "sensor.git_sync_remote_status"
@@ -303,3 +305,92 @@ async def test_reconfigure_refuses_while_paused(
 
         ls_remote.assert_not_called()
     assert entry.data["token"] is None
+
+
+PENDING = "sensor.git_sync_remote_pending_changes"
+LAST_ERROR = "sensor.git_sync_remote_last_error"
+
+
+async def test_sensors_stay_current_while_paused(
+    hass, setup_entry, freezer, config_dir: Path, bare_remote: Path
+) -> None:
+    entry = await setup_entry()
+    await set_paused(hass, True)
+    tip = remote_tip(bare_remote, BRANCH)
+    head = local_head(config_dir)
+    tracked = local_ref(config_dir, TRACKING_REF)
+    assert hass.states.get(PENDING).state == "0"
+    (config_dir / "automations.yaml").write_text("- id: paused edit\n")
+
+    await advance(hass, freezer, 30)  # change poll ticks only
+
+    state = hass.states.get(PENDING)
+    assert state.state == "1"
+    assert state.attributes["files"] == ["automations.yaml"]
+    assert hass.states.get(STATUS).state == "paused"
+    assert entry.runtime_data._debounce_unsub is None
+    assert remote_tip(bare_remote, BRANCH) == tip
+    assert local_head(config_dir) == head
+    assert local_ref(config_dir, TRACKING_REF) == tracked
+
+
+async def test_fallback_scan_refreshes_while_paused(
+    hass, setup_entry, freezer, config_dir: Path, bare_remote: Path
+) -> None:
+    entry = await setup_entry()
+    await set_paused(hass, True)
+    tip = remote_tip(bare_remote, BRANCH)
+    # A branch switch in a terminal changes no file, so only the scan sees it.
+    repo = Repo(str(config_dir))
+    try:
+        repo.refs[b"refs/heads/other"] = repo.refs[b"HEAD"]
+        repo.refs.set_symbolic_ref(b"HEAD", b"refs/heads/other")
+    finally:
+        repo.close()
+    await advance(hass, freezer, 15)
+    assert "other" not in (entry.runtime_data.data.error or "")
+
+    await advance(hass, freezer, 300)  # the fallback scan comes due
+
+    assert "other" in entry.runtime_data.data.error
+    assert "other" in hass.states.get(LAST_ERROR).state
+    assert hass.states.get(STATUS).state == "paused"
+    assert remote_tip(bare_remote, BRANCH) == tip
+
+
+async def test_unpause_while_index_locked_shows_unpaused_status(
+    hass, setup_entry, config_dir: Path
+) -> None:
+    entry = await setup_entry()
+    await set_paused(hass, True)
+    assert hass.states.get(STATUS).state == "paused"
+
+    with patch.object(SyncEngine, "outgoing_sync", side_effect=LockHeld("locked")):
+        await set_paused(hass, False)
+
+    assert hass.states.get(SWITCH).state == "off"
+    assert entry.runtime_data.data.status is Status.IN_SYNC
+    assert hass.states.get(STATUS).state == "in_sync"
+
+
+async def test_reload_while_paused_never_shows_in_sync(
+    hass, setup_entry, config_dir: Path
+) -> None:
+    entry = await setup_entry()
+    await set_paused(hass, True)
+    seen: list[str] = []
+
+    @callback
+    def _record(event) -> None:
+        if event.data["entity_id"] == STATUS and event.data["new_state"]:
+            seen.append(event.data["new_state"].state)
+
+    unsub = hass.bus.async_listen("state_changed", _record)
+    try:
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    finally:
+        unsub()
+
+    assert "paused" in seen
+    assert "in_sync" not in seen
