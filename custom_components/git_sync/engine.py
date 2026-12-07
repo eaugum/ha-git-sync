@@ -791,6 +791,11 @@ class SyncEngine:
 
     # -- conflicts ------------------------------------------------------------
 
+    def pending_changes(self) -> tuple[str, ...]:
+        """In-scope changes, and protected tracked files, the next sync commits."""
+        status = self._repo.status(self._scope())
+        return tuple(sorted({*status.changed, *status.denied_tracked}))
+
     def conflicts(self) -> tuple[Conflict, ...]:
         """Recompute the open conflicts from HEAD and the fetched remote tip."""
         repo = self._repo

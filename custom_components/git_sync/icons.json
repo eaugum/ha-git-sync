@@ -15,6 +15,32 @@
           "on": "mdi:sync-off"
         }
       }
+    },
+    "sensor": {
+      "incoming_commits": {
+        "default": "mdi:source-commit-end"
+      },
+      "pending_changes": {
+        "default": "mdi:file-clock"
+      },
+      "conflicts": {
+        "default": "mdi:source-merge"
+      },
+      "secret_findings": {
+        "default": "mdi:key-alert"
+      },
+      "next_push": {
+        "default": "mdi:timer-sand"
+      },
+      "last_error": {
+        "default": "mdi:alert-circle-outline"
+      },
+      "local_commit": {
+        "default": "mdi:source-commit"
+      },
+      "remote_commit": {
+        "default": "mdi:source-commit"
+      }
     }
   },
   "services": {

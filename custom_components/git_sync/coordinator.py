@@ -70,6 +70,7 @@ from .errors import (
     PushRejected,
     RemoteUnreachable,
 )
+from .gitrepo import LocalRepo
 from .merge import Choice, Conflict
 from .remote import RemoteConfig
 from .secret_scan import SecretFinding
@@ -96,6 +97,10 @@ class GitSyncData:
     last_push: datetime | None = None
     last_fetch: datetime | None = None
     error: str | None = None
+    pending: tuple[str, ...] = ()
+    next_push: datetime | None = None
+    local_commit: str | None = None
+    remote_commit: str | None = None
 
 
 @dataclass(frozen=True)
@@ -115,6 +120,18 @@ class _RepoState:
     remote_tip: bytes | None
     incoming: Incoming | None
     conflicts: tuple[Conflict, ...]
+    pending: tuple[str, ...] = ()
+    local_commit: str | None = None
+    remote_commit: str | None = None
+
+
+def _commit_summary(repo: LocalRepo, sha: bytes | None) -> str | None:
+    """The short sha and subject of a commit, e.g. `abc1234 Fix lights`."""
+    if sha is None:
+        return None
+    message = repo.dulwich_repo[sha].message.decode(errors="replace")
+    subject = message.strip().split("\n", 1)[0]
+    return f"{sha.decode()[:7]} {subject}".strip()
 
 
 def repo_slug(url: str) -> str:
@@ -237,6 +254,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         self._stopped = False
         self._timers: list[CALLBACK_TYPE] = []
         self._debounce_unsub: CALLBACK_TYPE | None = None
+        self._next_push: datetime | None = None
         self._fetch_unsub: CALLBACK_TYPE | None = None
 
         self._findings: tuple[SecretFinding, ...] = ()
@@ -284,9 +302,12 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
                 if unsub is not None:
                     unsub()
             self._debounce_unsub = self._fetch_unsub = None
+            self._next_push = None
             # Paused wins over every other status, so it shows at once; the
             # full state is re-read once a running operation has finished.
-            self.async_set_updated_data(replace(self.data, status=Status.PAUSED))
+            self.async_set_updated_data(
+                replace(self.data, status=Status.PAUSED, next_push=None)
+            )
             self._background(self.async_refresh(), "refresh after pause")
             return
         self.async_update_listeners()
@@ -436,6 +457,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
     @callback
     def _debounce_due(self, _now: datetime) -> None:
         self._debounce_unsub = None
+        self._set_next_push(None)
         if self._paused:
             return
         self._background(self.async_sync_now(), "debounced sync")
@@ -456,6 +478,14 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         self._debounce_unsub = async_call_later(
             self.hass, self._debounce, self._debounce_due
         )
+        self._set_next_push(dt_util.utcnow() + timedelta(seconds=self._debounce))
+
+    @callback
+    def _set_next_push(self, when: datetime | None) -> None:
+        """Record when the debounced sync is due and tell the entities."""
+        self._next_push = when
+        if self.data.next_push != when:
+            self.async_set_updated_data(replace(self.data, next_push=when))
 
     async def _async_fetch_cycle(self) -> None:
         try:
@@ -895,10 +925,27 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         branch = repo.current_branch()
         head = repo.head()
         tip = repo.get_ref(REMOTE_REF_PREFIX + self._branch.encode())
+        local_commit = _commit_summary(repo, head)
+        remote_commit = _commit_summary(repo, tip)
         if branch != self._branch:
-            return _RepoState(branch, head, tip, None, ())
+            return _RepoState(
+                branch=branch,
+                head=head,
+                remote_tip=tip,
+                incoming=None,
+                conflicts=(),
+                local_commit=local_commit,
+                remote_commit=remote_commit,
+            )
         return _RepoState(
-            branch, head, tip, self._engine.incoming(), self._engine.conflicts()
+            branch=branch,
+            head=head,
+            remote_tip=tip,
+            incoming=self._engine.incoming(),
+            conflicts=self._engine.conflicts(),
+            pending=self._engine.pending_changes(),
+            local_commit=local_commit,
+            remote_commit=remote_commit,
         )
 
     async def _async_compute_data(self) -> GitSyncData:
@@ -922,10 +969,15 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         if state is None:
             head, tip = previous.head, previous.remote_tip
             incoming, conflicts = previous.incoming, previous.conflicts
+            pending = previous.pending
+            local_commit = previous.local_commit
+            remote_commit = previous.remote_commit
             error = state_error
         else:
             head, tip = _hex(state.head), _hex(state.remote_tip)
             incoming, conflicts = state.incoming, state.conflicts
+            pending = state.pending
+            local_commit, remote_commit = state.local_commit, state.remote_commit
             error = None
             if state.branch != self._branch:
                 found = "a detached HEAD" if state.branch is None else state.branch
@@ -965,6 +1017,10 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
             last_push=self._last_push,
             last_fetch=self._last_fetch,
             error=error,
+            pending=pending,
+            next_push=self._next_push,
+            local_commit=local_commit,
+            remote_commit=remote_commit,
         )
 
     # -- issues ---------------------------------------------------------------
