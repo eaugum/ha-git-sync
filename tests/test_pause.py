@@ -12,6 +12,7 @@ import pytest
 from dulwich.repo import Repo
 from gitutil import BRANCH, make_remote_commit, remote_file, remote_tip
 from homeassistant.components.repairs import repairs_flow_manager
+from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
@@ -370,3 +371,26 @@ async def test_unpause_while_index_locked_shows_unpaused_status(
     assert hass.states.get(SWITCH).state == "off"
     assert entry.runtime_data.data.status is Status.IN_SYNC
     assert hass.states.get(STATUS).state == "in_sync"
+
+
+async def test_reload_while_paused_never_shows_in_sync(
+    hass, setup_entry, config_dir: Path
+) -> None:
+    entry = await setup_entry()
+    await set_paused(hass, True)
+    seen: list[str] = []
+
+    @callback
+    def _record(event) -> None:
+        if event.data["entity_id"] == STATUS and event.data["new_state"]:
+            seen.append(event.data["new_state"].state)
+
+    unsub = hass.bus.async_listen("state_changed", _record)
+    try:
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    finally:
+        unsub()
+
+    assert "paused" in seen
+    assert "in_sync" not in seen

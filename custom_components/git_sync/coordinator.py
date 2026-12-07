@@ -358,8 +358,12 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
             self.config_entry.data.get(CONF_FIRST_PUSH)
         )
         self._last_fetch = _parse_time(stored.get("last_fetch"))
+        # A paused entry shows paused from the start, not in_sync first.
         self.data = replace(
-            self.data, last_push=self._last_push, last_fetch=self._last_fetch
+            self.data,
+            status=Status.PAUSED if self._paused else self.data.status,
+            last_push=self._last_push,
+            last_fetch=self._last_fetch,
         )
 
     def _state_data(self) -> dict[str, Any]:
