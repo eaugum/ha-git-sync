@@ -276,3 +276,30 @@ async def test_running_sync_finishes_but_nothing_new_starts(
     assert calls == ["sync"]
     assert coordinator._retry_sync is False
     assert hass.states.get(STATUS).state == "paused"
+
+
+async def test_reconfigure_refuses_while_paused(
+    hass, setup_entry, bare_remote: Path
+) -> None:
+    entry = await setup_entry()
+    new_remote = {"url": str(bare_remote), "branch": BRANCH, "token": "new"}
+    with patch("custom_components.git_sync.config_flow.remote.ls_remote") as ls_remote:
+        # Paused before the flow starts: it aborts at once.
+        await set_paused(hass, True)
+        result = await entry.start_reconfigure_flow(hass)
+        assert result["type"] is FlowResultType.ABORT
+        assert result["reason"] == "paused"
+
+        # Paused while the form is open: the submit aborts, nothing is checked.
+        await set_paused(hass, False)
+        result = await entry.start_reconfigure_flow(hass)
+        assert result["type"] is FlowResultType.FORM
+        await set_paused(hass, True)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], new_remote
+        )
+        assert result["type"] is FlowResultType.ABORT
+        assert result["reason"] == "paused"
+
+        ls_remote.assert_not_called()
+    assert entry.data["token"] is None

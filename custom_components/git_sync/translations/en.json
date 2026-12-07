@@ -75,7 +75,8 @@
       "already_configured": "This repository and branch are already configured.",
       "branch_mismatch": "The repository in the configuration folder is on {found}, but `{expected}` was requested. Git Sync never switches branches: check out `{expected}` or choose that branch.",
       "reconfigure_successful": "The remote settings were updated.",
-      "single_instance_allowed": "Git Sync is already configured. Only one entry is possible, because it syncs the configuration folder's single repository."
+      "single_instance_allowed": "Git Sync is already configured. Only one entry is possible, because it syncs the configuration folder's single repository.",
+      "paused": "Git Sync is paused. Turn off the Paused switch, then reconfigure."
     }
   },
   "options": {
