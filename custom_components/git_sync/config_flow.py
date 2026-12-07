@@ -34,6 +34,7 @@ from homeassistant.helpers.selector import (
     TextSelectorConfig,
     TextSelectorType,
 )
+from homeassistant.util import dt as dt_util
 
 from . import const, remote
 from .const import (
@@ -43,6 +44,7 @@ from .const import (
     CONF_DEBOUNCE,
     CONF_EXCLUDE,
     CONF_FETCH_INTERVAL,
+    CONF_FIRST_PUSH,
     CONF_INCLUDE,
     CONF_SCAN_INTERVAL,
     CONF_SECRET_SCAN,
@@ -509,9 +511,12 @@ class GitSyncConfigFlow(ConfigFlow, domain=DOMAIN):
                         "First sync left %d conflict(s) to resolve",
                         len(outcome.result.conflicts),
                     )
+                data = dict(self._data)
+                if outcome.result is not None and outcome.result.pushed is not None:
+                    data[CONF_FIRST_PUSH] = dt_util.utcnow().isoformat()
                 return self.async_create_entry(
                     title=_title(self._data),
-                    data=self._data,
+                    data=data,
                     options=self._options,
                 )
             errors["base"] = outcome.error

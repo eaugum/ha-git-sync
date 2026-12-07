@@ -28,6 +28,9 @@ CONF_DEBOUNCE = "debounce"
 CONF_SCAN_INTERVAL = "scan_interval"
 CONF_FETCH_INTERVAL = "fetch_interval"
 CONF_SECRET_SCAN = "secret_scan"
+CONF_FIRST_PUSH = "first_push"
+
+STATE_STORE_VERSION = 1
 
 DEFAULT_INCLUDE = (
     "*.yaml",

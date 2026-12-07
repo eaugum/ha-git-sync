@@ -9,9 +9,17 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from gitutil import AUTHOR, BRANCH, make_remote_commit, remote_file, remote_tip
+from gitutil import (
+    AUTHOR,
+    BRANCH,
+    make_remote_commit,
+    remote_file,
+    remote_tip,
+    seed_repo,
+)
 from homeassistant import config_entries
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.git_sync import const
@@ -117,7 +125,9 @@ async def test_full_flow_remote_empty_creates_entry_and_pushes(
         "branch": "main",
         "username": None,
         "token": "secret",
+        "first_push": entry.data["first_push"],
     }
+    assert dt_util.parse_datetime(entry.data["first_push"]) is not None
     assert dict(entry.options) == {
         "include": list(DEFAULT_INCLUDE),
         "exclude": [],
@@ -134,6 +144,24 @@ async def test_full_flow_remote_empty_creates_entry_and_pushes(
     )
     assert remote_file(bare_remote, BRANCH, "secrets.yaml") is None
     assert LocalRepo.open(config_dir).current_branch() == BRANCH
+
+
+async def test_first_sync_records_first_push(
+    hass, config_dir: Path, bare_remote: Path, freezer
+) -> None:
+    freezer.move_to("2026-12-06 14:03:37+00:00")
+    result = await _finish(hass, await _to_confirm(hass, bare_remote))
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["result"].data["first_push"] == "2026-12-06T14:03:37+00:00"
+
+
+async def test_first_sync_without_push_records_no_first_push(
+    hass, config_dir: Path, bare_remote: Path
+) -> None:
+    seed_repo(config_dir, bare_remote)
+    result = await _finish(hass, await _to_confirm(hass, bare_remote))
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert "first_push" not in result["result"].data
 
 
 async def test_invalid_scheme(hass, bare_remote: Path) -> None:
