@@ -241,7 +241,7 @@ You can keep using git in a terminal next to Git Sync. Git Sync re-reads `HEAD`,
 - **Install replaces the index.** After writing the files, Install sets git's index to the new branch tip. Anything you staged by hand (`git add`) is dropped from the index; your files on disk stay as they are.
 - **Out-of-scope remote changes aren't on disk.** Install writes only in-scope files, so a remote change to an out-of-scope file is in the branch and the index, but not in `/config`. `git status` shows such files as modified. A manual `git commit -a` then commits the old content on disk, which reverts those remote changes.
 - **The index lock.** Git Sync holds git's `.git/index.lock` only while it commits or installs (not while it talks to the remote), and skips the cycle if another process holds the lock. If the lock stays for more than 10 minutes, the status sensor shows `error` and a Repair issue appears. Git leaves the file behind when a command crashes or is interrupted: if no git command is running, delete `/config/.git/index.lock`.
-- **Branches.** If you check out a different branch, Git Sync pauses (the status sensor shows `error`, and a Repair issue appears) until you check out the configured branch again.
+- **Branches.** If you check out a different branch, Git Sync stops syncing (the status sensor shows `error`, and a Repair issue appears) until you check out the configured branch again. This is not the same as the **Paused** switch, which stays off.
 
 ## Entities, actions and events
 

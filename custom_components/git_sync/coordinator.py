@@ -1019,7 +1019,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
                 found = "a detached HEAD" if state.branch is None else state.branch
                 error = (
                     f"the repository is on {found}, not {self._branch}; "
-                    "Git Sync is paused"
+                    "Git Sync has stopped syncing"
                 )
                 self._create_issue(
                     "branch_mismatch",
