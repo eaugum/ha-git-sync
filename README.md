@@ -22,6 +22,7 @@ Git Sync runs inside Home Assistant using [dulwich](https://www.dulwich.io/) (pu
 - [Manual git use](#manual-git-use)
 - [Entities, actions and events](#entities-actions-and-events)
 - [Example automation: reload after Install](#example-automation-reload-after-install)
+- [Example automation: notify on a problem](#example-automation-notify-on-a-problem)
 - [Limitations](#limitations)
 - [Brand assets](#brand-assets)
 
@@ -249,9 +250,59 @@ The entity IDs below assume a repository named `your-ha-config`. The middle part
 | Entity | Description |
 |---|---|
 | `update.git_sync_your_ha_config` | Incoming changes. `installed_version` and `latest_version` are short commit SHAs. Supports Install and Skip, with release notes. |
-| `sensor.git_sync_your_ha_config_status` | `in_sync`, `pushing`, `incoming`, `conflict`, `blocked_secret` or `error`. |
-| `sensor.git_sync_your_ha_config_last_push` | When Git Sync last pushed (a timestamp). |
-| `sensor.git_sync_your_ha_config_last_fetch` | When the remote last answered (a timestamp). |
+| `sensor.git_sync_your_ha_config_status` | `in_sync`, `pushing`, `incoming`, `conflict`, `blocked_secret`, `error` or `paused`. `paused` wins over all the others. |
+| `sensor.git_sync_your_ha_config_last_push` | When Git Sync last pushed (a timestamp). Kept across restarts. |
+| `sensor.git_sync_your_ha_config_last_fetch` | When the remote last answered (a timestamp). Kept across restarts. |
+
+**Switch:**
+
+| Entity | Description |
+|---|---|
+| `switch.git_sync_your_ha_config_paused` | **Paused.** A configuration entity that stops all syncing while it is on. |
+
+While paused, Git Sync does not commit, fetch, push, install, resolve a conflict or restore a backup, and makes no network call. The read-only state refresh continues, so the sensors keep showing the current state of the local repository. The **Sync now** and **Fetch now** buttons, the `git_sync.sync_now`, `git_sync.fetch` and `git_sync.restore_backup` actions, **Install**, the repair flows and **Reconfigure** all refuse with "Git Sync is paused".
+
+When you turn the switch off, Git Sync syncs at once and starts the fetch timer again. The pause is kept across restarts, so an entry you paused stays paused until you turn the switch off.
+
+**Buttons:**
+
+| Entity | Description |
+|---|---|
+| `button.git_sync_your_ha_config_sync_now` | **Sync now.** Same as the `git_sync.sync_now` action. |
+| `button.git_sync_your_ha_config_fetch_now` | **Fetch now.** Same as the `git_sync.fetch` action. |
+
+**Sensors:**
+
+| Entity | Description |
+|---|---|
+| `sensor.git_sync_your_ha_config_incoming_commits` | **Incoming commits.** The number of remote commits waiting for Install. The `files` attribute lists the in-scope files they change (up to 50). |
+| `sensor.git_sync_your_ha_config_pending_changes` | **Pending changes.** The number of in-scope files changed in Home Assistant that are not committed yet. The `files` attribute lists them (up to 50). |
+| `sensor.git_sync_your_ha_config_conflicts` | **Conflicts.** The number of conflicting files, with the paths in the `files` attribute (up to 50). |
+| `sensor.git_sync_your_ha_config_secret_findings` | **Secret findings.** The number of suspected secrets that block a commit. The `files` attribute lists the files (up to 50), never the values. |
+| `sensor.git_sync_your_ha_config_next_push` | **Next push.** When the pending changes will be committed and pushed (a timestamp). |
+
+Diagnostic sensors (listed under Diagnostic on the device page):
+
+| Entity | Description |
+|---|---|
+| `sensor.git_sync_your_ha_config_last_error` | **Last error.** The state is the last error text, cut to 255 characters. The full text is in the `message` attribute. |
+| `sensor.git_sync_your_ha_config_local_commit` | **Local commit.** The commit that the local branch points at. |
+| `sensor.git_sync_your_ha_config_remote_commit` | **Remote commit.** The commit that the remote branch pointed at on the last fetch. |
+
+**Binary sensor:**
+
+| Entity | Description |
+|---|---|
+| `binary_sensor.git_sync_your_ha_config_problem` | **Problem.** On when the status is `conflict`, `blocked_secret` or `error`. Off in every other state, and off while paused. |
+
+**Numbers:**
+
+| Entity | Description |
+|---|---|
+| `number.git_sync_your_ha_config_debounce` | **Debounce** (push delay after the last change): 10 to 3600 s, in steps of 10 s. |
+| `number.git_sync_your_ha_config_fetch_interval` | **Fetch interval:** 60 to 86400 s, in steps of 60 s. |
+
+These two are the same settings as **Push delay after the last change** and **Fetch interval** in the [options](#options). A new value takes effect at once, with no reload of the integration.
 
 **Actions:**
 
@@ -268,7 +319,7 @@ The entity IDs below assume a repository named `your-ha-config`. The middle part
 | `git_sync_pushed` | `entry_id`, `sha` (the pushed commit), `files` (the changed paths) |
 | `git_sync_installed` | `entry_id`, `old_sha`, `new_sha`, `files` (the in-scope paths that Install changed) |
 
-You can also download **diagnostics** from the integration page. The token, username and author details are redacted, and suspected secrets appear by file and line only.
+You can also download **diagnostics** from the integration page. They include whether Git Sync is paused and the number of pending and incoming changes. The token, username and author details are redacted, and suspected secrets appear by file and line only.
 
 ## Example automation: reload after Install
 
@@ -288,6 +339,26 @@ mode: queued
 ```
 
 The same pattern works for `scripts.yaml` (`script.reload`) and `scenes.yaml` (`scene.reload`).
+
+## Example automation: notify on a problem
+
+The **Problem** binary sensor turns on for a conflict, a suspected secret or an error. This automation sends a notification when that happens. Replace `<name>` with the middle part of your entity IDs:
+
+```yaml
+alias: Notify when Git Sync has a problem
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.git_sync_<name>_problem
+    to: "on"
+actions:
+  - action: notify.notify
+    data:
+      title: Git Sync needs attention
+      message: >-
+        Status: {{ states('sensor.git_sync_<name>_status') }}.
+        {{ states('sensor.git_sync_<name>_last_error') }}
+mode: single
+```
 
 ## Limitations
 

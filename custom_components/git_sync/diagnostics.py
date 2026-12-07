@@ -16,11 +16,12 @@ from .errors import GitSyncError
 TO_REDACT = {CONF_TOKEN, CONF_USERNAME, CONF_AUTHOR_NAME, CONF_AUTHOR_EMAIL}
 
 
-def _data(data: GitSyncData) -> dict[str, Any]:
+def _data(data: GitSyncData, paused: bool) -> dict[str, Any]:
     """The coordinator state; findings by path and line only, never values."""
     incoming = data.incoming
     return {
         "status": data.status.value,
+        "paused": paused,
         "head": data.head,
         "remote_tip": data.remote_tip,
         "incoming": None
@@ -31,6 +32,8 @@ def _data(data: GitSyncData) -> dict[str, Any]:
             "files": [change.path for change in incoming.files],
             "not_applied": list(incoming.not_applied),
         },
+        "incoming_commits": 0 if incoming is None else len(incoming.commits),
+        "pending": len(data.pending),
         "conflicts": [conflict.path for conflict in data.conflicts],
         "findings": [
             {"path": finding.path, "line": finding.line} for finding in data.findings
@@ -61,5 +64,5 @@ async def async_get_config_entry_diagnostics(
         "dulwich_version": ".".join(map(str, dulwich.__version__)),
         "backups": names,
         "backups_error": backups_error,
-        "data": _data(coordinator.data),
+        "data": _data(coordinator.data, coordinator.paused),
     }

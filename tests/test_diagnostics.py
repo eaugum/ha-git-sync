@@ -74,3 +74,17 @@ async def test_diagnostics_reports_backup_listing_error(
         result = await get_diagnostics_for_config_entry(hass, hass_client, entry)
     assert result["backups"] == []
     assert result["backups_error"] == "denied"
+
+
+async def test_diagnostics_include_paused(hass, hass_client, setup_entry) -> None:
+    entry = await setup_entry()
+    result = await get_diagnostics_for_config_entry(hass, hass_client, entry)
+    assert result["data"]["paused"] is False
+    assert result["data"]["pending"] == 0
+    assert result["data"]["incoming_commits"] == 0
+
+    await entry.runtime_data.async_set_paused(True)
+    result = await get_diagnostics_for_config_entry(hass, hass_client, entry)
+    assert result["data"]["paused"] is True
+    assert result["data"]["status"] == "paused"
+    assert TOKEN not in json.dumps(result)
