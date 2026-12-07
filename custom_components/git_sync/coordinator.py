@@ -332,7 +332,9 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
             )
             self._background(self.async_refresh(), "refresh after pause")
             return
-        self.async_update_listeners()
+        # Drop the paused status first: a sync that is skipped (index lock
+        # held) restores the data from before it, which must not say paused.
+        await self.async_refresh()
         try:
             await self.async_sync_now()
         finally:

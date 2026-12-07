@@ -20,6 +20,7 @@ from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 from custom_components.git_sync.const import DOMAIN, Status
 from custom_components.git_sync.engine import REMOTE_REF_PREFIX, SyncEngine
+from custom_components.git_sync.errors import LockHeld
 
 SWITCH = "switch.git_sync_remote_paused"
 STATUS = "sensor.git_sync_remote_status"
@@ -354,3 +355,18 @@ async def test_fallback_scan_refreshes_while_paused(
     assert "other" in hass.states.get(LAST_ERROR).state
     assert hass.states.get(STATUS).state == "paused"
     assert remote_tip(bare_remote, BRANCH) == tip
+
+
+async def test_unpause_while_index_locked_shows_unpaused_status(
+    hass, setup_entry, config_dir: Path
+) -> None:
+    entry = await setup_entry()
+    await set_paused(hass, True)
+    assert hass.states.get(STATUS).state == "paused"
+
+    with patch.object(SyncEngine, "outgoing_sync", side_effect=LockHeld("locked")):
+        await set_paused(hass, False)
+
+    assert hass.states.get(SWITCH).state == "off"
+    assert entry.runtime_data.data.status is Status.IN_SYNC
+    assert hass.states.get(STATUS).state == "in_sync"
