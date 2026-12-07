@@ -13,7 +13,7 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.const import EntityCategory
+from homeassistant.const import MAX_LENGTH_STATE_STATE, EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -41,7 +41,18 @@ def _files(paths: Iterable[str]) -> dict[str, Any]:
     return {"files": list(paths)[:MAX_FILES]}
 
 
-def _count(key: str, value_fn, attr_fn=None) -> GitSyncSensorDescription:
+def _cap(text: str | None) -> str | None:
+    """`text` cut to the longest state Home Assistant accepts."""
+    if text is not None and len(text) > MAX_LENGTH_STATE_STATE:
+        return text[: MAX_LENGTH_STATE_STATE - 1] + "\u2026"
+    return text
+
+
+def _count(
+    key: str,
+    value_fn: Callable[[GitSyncData], int],
+    attr_fn: Callable[[GitSyncData], dict[str, Any]] | None = None,
+) -> GitSyncSensorDescription:
     return GitSyncSensorDescription(
         key=key,
         translation_key=key,
@@ -103,19 +114,20 @@ SENSORS: tuple[GitSyncSensorDescription, ...] = (
         key="last_error",
         translation_key="last_error",
         entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda data: data.error,
+        value_fn=lambda data: _cap(data.error),
+        attr_fn=lambda data: {"message": data.error},
     ),
     GitSyncSensorDescription(
         key="local_commit",
         translation_key="local_commit",
         entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda data: data.local_commit,
+        value_fn=lambda data: _cap(data.local_commit),
     ),
     GitSyncSensorDescription(
         key="remote_commit",
         translation_key="remote_commit",
         entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda data: data.remote_commit,
+        value_fn=lambda data: _cap(data.remote_commit),
     ),
 )
 

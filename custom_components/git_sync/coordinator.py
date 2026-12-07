@@ -929,17 +929,23 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         remote_commit = _commit_summary(repo, tip)
         if branch != self._branch:
             return _RepoState(
-                branch, head, tip, None, (), (), local_commit, remote_commit
+                branch=branch,
+                head=head,
+                remote_tip=tip,
+                incoming=None,
+                conflicts=(),
+                local_commit=local_commit,
+                remote_commit=remote_commit,
             )
         return _RepoState(
-            branch,
-            head,
-            tip,
-            self._engine.incoming(),
-            self._engine.conflicts(),
-            self._engine.pending_changes(),
-            local_commit,
-            remote_commit,
+            branch=branch,
+            head=head,
+            remote_tip=tip,
+            incoming=self._engine.incoming(),
+            conflicts=self._engine.conflicts(),
+            pending=self._engine.pending_changes(),
+            local_commit=local_commit,
+            remote_commit=remote_commit,
         )
 
     async def _async_compute_data(self) -> GitSyncData:

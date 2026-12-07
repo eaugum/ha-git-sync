@@ -230,3 +230,22 @@ async def test_last_error_sensor(hass, setup_entry, config_dir: Path) -> None:
     ):
         await entry.runtime_data.async_sync_now()
     assert "down" in hass.states.get(sensor_id("last_error")).state
+
+
+async def test_long_text_states_capped_at_255(
+    hass, setup_entry, config_dir: Path, bare_remote: Path
+) -> None:
+    entry = await setup_entry()
+    long = "x" * 400
+    (config_dir / "a.yaml").write_text("a: 1\n")
+    with patch.object(SyncEngine, "outgoing_sync", side_effect=RemoteUnreachable(long)):
+        await entry.runtime_data.async_sync_now()
+    state = hass.states.get(sensor_id("last_error"))
+    assert len(state.state) == 255
+    assert long in state.attributes["message"]
+
+    make_remote_commit(bare_remote, BRANCH, {"b.yaml": b"b: 1\n"}, message=long)
+    await entry.runtime_data.async_fetch()
+    state = hass.states.get(sensor_id("remote_commit"))
+    assert state.state != "unknown"
+    assert len(state.state) == 255
