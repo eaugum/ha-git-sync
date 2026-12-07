@@ -1,5 +1,13 @@
 {
   "entity": {
+    "button": {
+      "sync_now": {
+        "default": "mdi:source-branch-sync"
+      },
+      "fetch_now": {
+        "default": "mdi:download"
+      }
+    },
     "switch": {
       "paused": {
         "default": "mdi:sync",

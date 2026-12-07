@@ -60,6 +60,11 @@ def _raise_errors(key: str, errors: list[str]) -> None:
         raise _failed(key, "; ".join(errors))
 
 
+def raise_for_result(key: str, result: str | None) -> None:
+    """Raise the translated error for a coordinator result; None means success."""
+    _raise_errors(key, [] if result is None else [result])
+
+
 def _coordinators(hass: HomeAssistant, call: ServiceCall) -> list[GitSyncCoordinator]:
     """The entry named in the call, else every loaded entry."""
     entry_id: str | None = call.data.get(ATTR_CONFIG_ENTRY_ID)

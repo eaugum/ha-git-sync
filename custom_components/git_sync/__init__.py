@@ -17,6 +17,7 @@ from .coordinator import (
 from .services import async_setup_services
 
 PLATFORMS: list[Platform] = [
+    Platform.BUTTON,
     Platform.SENSOR,
     Platform.SWITCH,
     Platform.UPDATE,
