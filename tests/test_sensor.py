@@ -157,6 +157,23 @@ async def test_pending_changes_counts_unsynced_edits(
     assert hass.states.get(sensor_id("pending_changes")).state == "0"
 
 
+async def test_pending_changes_update_on_poll_before_push(
+    hass, setup_entry, freezer, config_dir: Path, bare_remote: Path
+) -> None:
+    await setup_entry(debounce=3600)
+    (config_dir / "a.yaml").write_text("a: 1\n")
+
+    freezer.tick(timedelta(seconds=15))  # one change poll tick, no manual refresh
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    state = hass.states.get(sensor_id("pending_changes"))
+    assert state.state == "1"
+    assert state.attributes["files"] == ["a.yaml"]
+    assert hass.states.get(sensor_id("next_push")).state != "unknown"
+    assert remote_file(bare_remote, BRANCH, "a.yaml") is None
+
+
 async def test_pending_files_attribute_capped_at_50(
     hass, setup_entry, config_dir: Path
 ) -> None:
