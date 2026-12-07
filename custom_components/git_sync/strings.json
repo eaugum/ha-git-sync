@@ -143,11 +143,40 @@
           "error": "Error",
           "paused": "Paused"
         }
+      },
+      "incoming_commits": {
+        "name": "Incoming commits"
+      },
+      "pending_changes": {
+        "name": "Pending changes"
+      },
+      "conflicts": {
+        "name": "Conflicts"
+      },
+      "secret_findings": {
+        "name": "Secret findings"
+      },
+      "next_push": {
+        "name": "Next push"
+      },
+      "last_error": {
+        "name": "Last error"
+      },
+      "local_commit": {
+        "name": "Local commit"
+      },
+      "remote_commit": {
+        "name": "Remote commit"
       }
     },
     "switch": {
       "paused": {
         "name": "Paused"
+      }
+    },
+    "binary_sensor": {
+      "problem": {
+        "name": "Problem"
       }
     }
   },

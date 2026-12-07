@@ -1,17 +1,19 @@
-"""Sensors: last push, last fetch and the sync status."""
+"""Sensors: timestamps, status, counts with file lists, and commit summaries."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
+    SensorStateClass,
 )
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -27,7 +29,26 @@ if TYPE_CHECKING:
 class GitSyncSensorDescription(SensorEntityDescription):
     """A sensor and how to read its value from the coordinator data."""
 
-    value_fn: Callable[[GitSyncData], datetime | str | None]
+    value_fn: Callable[[GitSyncData], datetime | str | int | None]
+    attr_fn: Callable[[GitSyncData], dict[str, Any]] | None = None
+
+
+MAX_FILES = 50
+
+
+def _files(paths: Iterable[str]) -> dict[str, Any]:
+    """The `files` attribute: at most MAX_FILES paths."""
+    return {"files": list(paths)[:MAX_FILES]}
+
+
+def _count(key: str, value_fn, attr_fn=None) -> GitSyncSensorDescription:
+    return GitSyncSensorDescription(
+        key=key,
+        translation_key=key,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=value_fn,
+        attr_fn=attr_fn,
+    )
 
 
 SENSORS: tuple[GitSyncSensorDescription, ...] = (
@@ -49,6 +70,52 @@ SENSORS: tuple[GitSyncSensorDescription, ...] = (
         device_class=SensorDeviceClass.ENUM,
         options=[status.value for status in Status],
         value_fn=lambda data: data.status.value,
+    ),
+    _count(
+        "incoming_commits",
+        lambda data: len(data.incoming.commits) if data.incoming else 0,
+        lambda data: _files(
+            change.path for change in (data.incoming.files if data.incoming else ())
+        ),
+    ),
+    _count(
+        "pending_changes",
+        lambda data: len(data.pending),
+        lambda data: _files(data.pending),
+    ),
+    _count(
+        "conflicts",
+        lambda data: len(data.conflicts),
+        lambda data: _files(conflict.path for conflict in data.conflicts),
+    ),
+    _count(
+        "secret_findings",
+        lambda data: len(data.findings),
+        lambda data: _files(dict.fromkeys(f.path for f in data.findings)),
+    ),
+    GitSyncSensorDescription(
+        key="next_push",
+        translation_key="next_push",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value_fn=lambda data: data.next_push,
+    ),
+    GitSyncSensorDescription(
+        key="last_error",
+        translation_key="last_error",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda data: data.error,
+    ),
+    GitSyncSensorDescription(
+        key="local_commit",
+        translation_key="local_commit",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda data: data.local_commit,
+    ),
+    GitSyncSensorDescription(
+        key="remote_commit",
+        translation_key="remote_commit",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda data: data.remote_commit,
     ),
 )
 
@@ -82,6 +149,13 @@ class GitSyncSensor(CoordinatorEntity["GitSyncCoordinator"], SensorEntity):
         self._attr_device_info = device_info(coordinator)
 
     @property
-    def native_value(self) -> datetime | str | None:
+    def native_value(self) -> datetime | str | int | None:
         """The current value."""
         return self.entity_description.value_fn(self.coordinator.data)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """The file list of a count sensor, if it has one."""
+        if (attr_fn := self.entity_description.attr_fn) is None:
+            return None
+        return attr_fn(self.coordinator.data)
