@@ -284,6 +284,28 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         """True while syncing is paused: no git write and no network call."""
         return self._paused
 
+    @property
+    def debounce(self) -> int:
+        """Seconds to wait after the last detected change before pushing."""
+        return self._debounce
+
+    @property
+    def fetch_interval(self) -> int:
+        """Seconds between checks for remote changes."""
+        return self._fetch_interval
+
+    async def async_set_debounce(self, seconds: int) -> None:
+        """Apply a new push delay; a pending push is re-armed with it."""
+        self._debounce = seconds
+        if self._debounce_unsub is not None:
+            self._schedule_debounced_sync()
+
+    async def async_set_fetch_interval(self, seconds: int) -> None:
+        """Apply a new fetch interval; a pending fetch is re-armed with it."""
+        self._fetch_interval = self._fetch_delay = seconds
+        if self._fetch_unsub is not None:
+            self._arm_fetch()
+
     async def async_set_paused(self, paused: bool) -> None:
         """Pause or resume syncing; the choice is persisted.
 

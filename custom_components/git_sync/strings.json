@@ -125,6 +125,14 @@
         "name": "Fetch now"
       }
     },
+    "number": {
+      "debounce": {
+        "name": "Debounce"
+      },
+      "fetch_interval": {
+        "name": "Fetch interval"
+      }
+    },
     "sensor": {
       "last_push": {
         "name": "Last push"

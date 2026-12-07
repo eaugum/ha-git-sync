@@ -8,6 +8,14 @@
         "default": "mdi:download"
       }
     },
+    "number": {
+      "debounce": {
+        "default": "mdi:timer-outline"
+      },
+      "fetch_interval": {
+        "default": "mdi:timer-refresh-outline"
+      }
+    },
     "switch": {
       "paused": {
         "default": "mdi:sync",
