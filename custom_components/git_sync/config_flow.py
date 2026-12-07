@@ -20,6 +20,7 @@ from dulwich.refs import check_ref_format
 from dulwich.repo import Repo
 from homeassistant.config_entries import (
     ConfigEntry,
+    ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
     OptionsFlowWithReload,
@@ -538,6 +539,9 @@ class GitSyncConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Change the URL, branch or credentials; the repository stays put."""
         entry = self._get_reconfigure_entry()
+        if entry.state is ConfigEntryState.LOADED and entry.runtime_data.paused:
+            # Checking new settings contacts the remote: not while paused.
+            return self.async_abort(reason="paused")
         errors: dict[str, str] = {}
         defaults: Mapping[str, Any] = entry.data
         if user_input is not None:

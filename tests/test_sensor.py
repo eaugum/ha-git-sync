@@ -49,6 +49,7 @@ async def test_status_sensor_enum_options(hass, setup_entry) -> None:
         "conflict",
         "blocked_secret",
         "error",
+        "paused",
     ]
     assert state.attributes["options"] == [s.value for s in Status]
 

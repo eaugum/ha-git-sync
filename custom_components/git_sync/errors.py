@@ -8,8 +8,18 @@ if TYPE_CHECKING:
     from .secret_scan import SecretFinding
 
 
+PAUSED_MESSAGE = "Git Sync is paused"
+
+
 class GitSyncError(Exception):
     """Base class for all Git Sync errors."""
+
+
+class Paused(GitSyncError):
+    """Git Sync is paused: the operation was refused and nothing was done."""
+
+    def __init__(self, message: str = PAUSED_MESSAGE) -> None:
+        super().__init__(message)
 
 
 class AuthError(GitSyncError):

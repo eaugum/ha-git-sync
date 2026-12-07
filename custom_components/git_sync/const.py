@@ -14,6 +14,7 @@ class Status(StrEnum):
     CONFLICT = "conflict"
     BLOCKED_SECRET = "blocked_secret"
     ERROR = "error"
+    PAUSED = "paused"
 
 
 CONF_URL = "url"
