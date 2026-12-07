@@ -24,7 +24,7 @@ from . import backups
 from .const import DOMAIN
 from .coordinator import GitSyncCoordinator
 from .engine import REMOTE_REF_PREFIX, SyncEngine
-from .errors import GitSyncError, RemoteChanged
+from .errors import PAUSED_MESSAGE, GitSyncError, Paused, RemoteChanged
 from .merge import Choice, Conflict, conflict_diff
 from .secret_scan import SecretFinding
 
@@ -156,6 +156,8 @@ class ConflictRepairFlow(RepairsFlow):
         coordinator = self._coordinator()
         if coordinator is None:
             return self.async_abort(reason="not_loaded")
+        if coordinator.paused:
+            return self.async_abort(reason="paused")
         state = await self.hass.async_add_executor_job(_load, coordinator.engine)
         if not state.conflicts:
             ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
@@ -204,6 +206,8 @@ class ConflictRepairFlow(RepairsFlow):
             return self.async_abort(reason="not_loaded")
         try:
             await coordinator.async_resolve(self._choices, state.remote_tip)
+        except Paused:
+            return self.async_abort(reason="paused")
         except RemoteChanged:
             return await self._async_overview("remote_changed")
         except (GitSyncError, ValueError, TimeoutError) as err:
@@ -231,6 +235,8 @@ class SecretRepairFlow(RepairsFlow):
         coordinator = self._coordinator()
         if coordinator is None:
             return self.async_abort(reason="not_loaded")
+        if coordinator.paused:
+            return self.async_abort(reason="paused")
         findings = coordinator.data.findings
         if not findings:
             ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
@@ -248,6 +254,8 @@ class SecretRepairFlow(RepairsFlow):
         coordinator = self._coordinator()
         if coordinator is None:
             return self.async_abort(reason="not_loaded")
+        if coordinator.paused:
+            return self.async_abort(reason="paused")
         if user_input is None:
             return self._fixed_form(coordinator)
         return await self._async_after_sync(
@@ -264,6 +272,8 @@ class SecretRepairFlow(RepairsFlow):
         to the menu. Finishing deletes the issue (the repairs manager does
         so), so the flow finishes only when nothing is blocking.
         """
+        if sync_error == PAUSED_MESSAGE:
+            return self.async_abort(reason="paused")
         if sync_error is not None:
             return self._fixed_form(coordinator, "sync_failed", sync_error)
         if not coordinator.data.findings:
@@ -300,6 +310,8 @@ class SecretRepairFlow(RepairsFlow):
         coordinator = self._coordinator()
         if coordinator is None:
             return self.async_abort(reason="not_loaded")
+        if coordinator.paused:
+            return self.async_abort(reason="paused")
         error = None
         if user_input is not None and self._shown:
             chosen = [self._shown[int(i)] for i in user_input.get(FINDINGS, [])]
@@ -367,11 +379,15 @@ class RestoreRepairFlow(RepairsFlow):
         coordinator = self._coordinator()
         if coordinator is None:
             return self.async_abort(reason="not_loaded")
+        if coordinator.paused:
+            return self.async_abort(reason="paused")
         # The flow manager passes {"issue_id": ...} on the first call, so the
         # form counts as submitted only once a backup has been shown.
         if user_input is not None and self._name is not None:
             try:
                 await coordinator.async_restore_backup(self._name)
+            except Paused:
+                return self.async_abort(reason="paused")
             except (GitSyncError, TimeoutError) as err:
                 return self._form("restore_failed", str(err) or type(err).__name__)
             ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)

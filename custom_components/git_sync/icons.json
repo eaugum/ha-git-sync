@@ -1,4 +1,14 @@
 {
+  "entity": {
+    "switch": {
+      "paused": {
+        "default": "mdi:sync",
+        "state": {
+          "on": "mdi:sync-off"
+        }
+      }
+    }
+  },
   "services": {
     "sync_now": {
       "service": "mdi:source-branch-sync"

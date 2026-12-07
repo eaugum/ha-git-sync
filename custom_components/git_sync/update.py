@@ -15,7 +15,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .engine import render_release_notes
-from .errors import ConflictsOpen, GitSyncError, SecretsFound
+from .errors import ConflictsOpen, GitSyncError, Paused, SecretsFound
 
 if TYPE_CHECKING:
     from .coordinator import GitSyncConfigEntry, GitSyncCoordinator
@@ -143,6 +143,10 @@ class GitSyncUpdate(CoordinatorEntity["GitSyncCoordinator"], UpdateEntity):
         """Install the remote tip; never reloads or restarts anything."""
         try:
             await self.coordinator.async_install()
+        except Paused as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="paused"
+            ) from err
         except ConflictsOpen as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="conflict_open"

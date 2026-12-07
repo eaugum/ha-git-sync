@@ -131,8 +131,14 @@
           "incoming": "Incoming changes",
           "conflict": "Conflict",
           "blocked_secret": "Blocked by suspected secret",
-          "error": "Error"
+          "error": "Error",
+          "paused": "Paused"
         }
+      }
+    },
+    "switch": {
+      "paused": {
+        "name": "Paused"
       }
     }
   },
@@ -179,7 +185,8 @@
         },
         "abort": {
           "no_conflicts": "There is no conflict to resolve any more.",
-          "not_loaded": "The Git Sync entry is not loaded. Reload it and try again."
+          "not_loaded": "The Git Sync entry is not loaded. Reload it and try again.",
+          "paused": "Git Sync is paused. Turn off the Paused switch, then try again."
         }
       }
     },
@@ -214,7 +221,8 @@
         },
         "abort": {
           "no_findings": "There are no suspected secrets blocking a commit any more.",
-          "not_loaded": "The Git Sync entry is not loaded. Reload it and try again."
+          "not_loaded": "The Git Sync entry is not loaded. Reload it and try again.",
+          "paused": "Git Sync is paused. Turn off the Paused switch, then try again."
         }
       }
     },
@@ -232,7 +240,8 @@
         },
         "abort": {
           "no_backup": "There is no install backup to restore.",
-          "not_loaded": "The Git Sync entry is not loaded. Reload it and try again."
+          "not_loaded": "The Git Sync entry is not loaded. Reload it and try again.",
+          "paused": "Git Sync is paused. Turn off the Paused switch, then try again."
         }
       }
     }
@@ -276,6 +285,9 @@
     },
     "restore_sync_failed": {
       "message": "The backup files were restored, but syncing them to the remote failed: {error}"
+    },
+    "paused": {
+      "message": "Git Sync is paused. Turn off the Paused switch to sync again."
     }
   },
   "selector": {

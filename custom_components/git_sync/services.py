@@ -12,7 +12,7 @@ from homeassistant.helpers import config_validation as cv
 
 from . import backups
 from .const import DOMAIN
-from .errors import GitSyncError
+from .errors import PAUSED_MESSAGE, GitSyncError, Paused
 
 if TYPE_CHECKING:
     from .coordinator import GitSyncCoordinator
@@ -48,6 +48,18 @@ def _failed(key: str, error: str) -> HomeAssistantError:
     )
 
 
+def _paused() -> HomeAssistantError:
+    return HomeAssistantError(translation_domain=DOMAIN, translation_key="paused")
+
+
+def _raise_errors(key: str, errors: list[str]) -> None:
+    """Raise if any entry failed; a refusal because of the pause wins."""
+    if PAUSED_MESSAGE in errors:
+        raise _paused()
+    if errors:
+        raise _failed(key, "; ".join(errors))
+
+
 def _coordinators(hass: HomeAssistant, call: ServiceCall) -> list[GitSyncCoordinator]:
     """The entry named in the call, else every loaded entry."""
     entry_id: str | None = call.data.get(ATTR_CONFIG_ENTRY_ID)
@@ -73,8 +85,7 @@ async def _async_sync_now(call: ServiceCall) -> None:
         for coordinator in _coordinators(call.hass, call)
         if (error := await coordinator.async_sync_now()) is not None
     ]
-    if errors:
-        raise _failed("sync_failed", "; ".join(errors))
+    _raise_errors("sync_failed", errors)
 
 
 async def _async_fetch(call: ServiceCall) -> None:
@@ -84,14 +95,15 @@ async def _async_fetch(call: ServiceCall) -> None:
         for coordinator in _coordinators(call.hass, call)
         if (error := await coordinator.async_fetch()) is not None
     ]
-    if errors:
-        raise _failed("fetch_failed", "; ".join(errors))
+    _raise_errors("fetch_failed", errors)
 
 
 async def _async_restore_backup(call: ServiceCall) -> None:
     """Restore a backup (the latest by default), then sync it."""
     # Git Sync allows a single config entry.
     coordinator = _coordinators(call.hass, call)[0]
+    if coordinator.paused:
+        raise _paused()
     try:
         names = await call.hass.async_add_executor_job(
             backups.list_names, coordinator.engine.root
@@ -105,6 +117,8 @@ async def _async_restore_backup(call: ServiceCall) -> None:
         raise _invalid("unknown_backup", backup=name)
     try:
         result = await coordinator.async_restore_backup(name)
+    except Paused as err:
+        raise _paused() from err
     except (GitSyncError, TimeoutError) as err:
         error = coordinator.last_error or str(err) or type(err).__name__
         raise _failed("restore_failed", error) from err

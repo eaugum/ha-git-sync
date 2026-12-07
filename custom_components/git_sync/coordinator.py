@@ -62,9 +62,11 @@ from .engine import (
     SyncEngine,
 )
 from .errors import (
+    PAUSED_MESSAGE,
     AuthError,
     GitSyncError,
     LockHeld,
+    Paused,
     PushRejected,
     RemoteUnreachable,
 )
@@ -260,6 +262,40 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         return self._run_error
 
     @property
+    def paused(self) -> bool:
+        """True while syncing is paused: no git write and no network call."""
+        return self._paused
+
+    async def async_set_paused(self, paused: bool) -> None:
+        """Pause or resume syncing; the choice is persisted.
+
+        Pausing cancels the scheduled debounced sync, the fetch timer and a
+        queued retry; an operation already running may finish, but nothing
+        new starts. Resuming syncs at once (pushing edits made meanwhile)
+        and re-arms the fetch timer.
+        """
+        if paused == self._paused:
+            return
+        self._paused = paused
+        self._save_state()
+        if paused:
+            self._retry_sync = False
+            for unsub in (self._debounce_unsub, self._fetch_unsub):
+                if unsub is not None:
+                    unsub()
+            self._debounce_unsub = self._fetch_unsub = None
+            # Paused wins over every other status, so it shows at once; the
+            # full state is re-read once a running operation has finished.
+            self.async_set_updated_data(replace(self.data, status=Status.PAUSED))
+            self._background(self.async_refresh(), "refresh after pause")
+            return
+        self.async_update_listeners()
+        try:
+            await self.async_sync_now()
+        finally:
+            self._arm_fetch()
+
+    @property
     def engine(self) -> SyncEngine:
         """The sync engine (call it only from the executor)."""
         return self._engine
@@ -308,8 +344,10 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
     async def async_allow(self, findings: Iterable[SecretFinding]) -> str | None:
         """Allow these findings from now on, then run the outgoing sync again.
 
-        Returns what `async_sync_now` returns.
+        Returns what `async_sync_now` returns. Raises Paused while paused.
         """
+        if self._paused:
+            raise Paused
         # Updated in memory before awaiting the save, so concurrent calls
         # each build on the other's additions.
         self._set_allowlist(
@@ -370,7 +408,11 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         )
 
     async def _async_first_refresh(self) -> None:
-        await self._async_poll()  # the baseline snapshot
+        await self._async_poll()  # the baseline snapshot (read-only)
+        if self._paused:
+            # No sync and no fetch timer: only the read-only state refresh.
+            await self.async_refresh()
+            return
         try:
             # Push edits made while Home Assistant was down; this also fetches.
             await self.async_sync_now()
@@ -381,24 +423,34 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
 
     @callback
     def _poll_due(self, _now: datetime) -> None:
+        if self._paused:
+            return
         self._background(self._async_poll(), "change poll")
 
     @callback
     def _scan_due(self, _now: datetime) -> None:
+        if self._paused:
+            return
         self._background(self.async_sync_now(), "fallback scan")
 
     @callback
     def _debounce_due(self, _now: datetime) -> None:
         self._debounce_unsub = None
+        if self._paused:
+            return
         self._background(self.async_sync_now(), "debounced sync")
 
     @callback
     def _fetch_due(self, _now: datetime) -> None:
         self._fetch_unsub = None
+        if self._paused:
+            return
         self._background(self._async_fetch_cycle(), "fetch")
 
     @callback
     def _schedule_debounced_sync(self) -> None:
+        if self._paused:
+            return
         if self._debounce_unsub is not None:
             self._debounce_unsub()
         self._debounce_unsub = async_call_later(
@@ -414,10 +466,15 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
 
     @callback
     def _arm_fetch(self) -> None:
-        if not self._stopped:
-            self._fetch_unsub = async_call_later(
-                self.hass, self._fetch_delay, self._fetch_due
-            )
+        if self._stopped or self._paused:
+            return
+        if self._fetch_unsub is not None:
+            # Never two fetch timers (for example after a quick unpause
+            # while a fetch cycle was still running).
+            self._fetch_unsub()
+        self._fetch_unsub = async_call_later(
+            self.hass, self._fetch_delay, self._fetch_due
+        )
 
     async def _async_poll(self) -> None:
         """Compare the in-scope snapshot with the last one (read-only)."""
@@ -441,7 +498,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         if previous is not None and snapshot != previous:
             self._retry_sync = False
             self._schedule_debounced_sync()
-        elif self._retry_sync:
+        elif self._retry_sync and not self._paused:
             self._retry_sync = False
             self._background(self.async_sync_now(), "retried sync")
 
@@ -614,8 +671,18 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         While a timed-out call is still running in the executor, nothing else
         touches the engine: the call is skipped (an outgoing sync is retried on
         the next poll tick).
+
+        While paused every call is refused, also one that was waiting for
+        the lock when the pause began: `_run_error` is the paused message,
+        or Paused is raised when `reraise`.
         """
         async with self._lock:
+            if self._paused:
+                _LOGGER.debug("Git Sync is paused; skipping")
+                self._run_error = PAUSED_MESSAGE
+                if reraise:
+                    raise Paused
+                return None
             if self._orphan is not None:
                 _LOGGER.debug("A timed-out operation is still running; skipping")
                 self._run_error = _STILL_RUNNING
@@ -876,7 +943,9 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         self._sync_secret_issue()
 
         error = error or self._stale_lock_error or self._push_error or self._op_error
-        if self._findings:
+        if self._paused:
+            status = Status.PAUSED
+        elif self._findings:
             status = Status.BLOCKED_SECRET
         elif conflicts:
             status = Status.CONFLICT
