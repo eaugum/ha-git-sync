@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 
 from gitutil import seed_repo
@@ -9,13 +10,14 @@ from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.git_sync.const import DOMAIN
+from custom_components.git_sync.coordinator import GitSyncCoordinator
 
 LAST_PUSH = "sensor.git_sync_remote_last_push"
 LAST_FETCH = "sensor.git_sync_remote_last_fetch"
 
 
 async def test_last_push_and_fetch_survive_reload(
-    hass, setup_entry, freezer, config_dir: Path
+    hass, hass_storage, setup_entry, freezer, config_dir: Path
 ) -> None:
     freezer.move_to("2026-12-05 10:00:00+00:00")
     entry = await setup_entry()
@@ -25,12 +27,22 @@ async def test_last_push_and_fetch_survive_reload(
     assert hass.states.get(LAST_PUSH).state == "2026-12-05T10:05:00+00:00"
     assert hass.states.get(LAST_FETCH).state == "2026-12-05T10:05:00+00:00"
 
+    # Unloading flushes the state: the store holds both pre-reload values.
     freezer.move_to("2026-12-05 11:00:00+00:00")
-    assert await hass.config_entries.async_reload(entry.entry_id)
-    await hass.async_block_till_done(wait_background_tasks=True)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    stored = hass_storage[f"git_sync.state.{entry.entry_id}"]["data"]
+    assert stored["last_push"] == "2026-12-05T10:05:00+00:00"
+    assert stored["last_fetch"] == "2026-12-05T10:05:00+00:00"
 
+    # Loading alone (no first refresh) restores both.
+    coordinator = GitSyncCoordinator(hass, entry)
+    await coordinator.async_load_state()
+    assert coordinator._last_push == datetime(2026, 12, 5, 10, 5, tzinfo=UTC)
+    assert coordinator._last_fetch == datetime(2026, 12, 5, 10, 5, tzinfo=UTC)
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert hass.states.get(LAST_PUSH).state == "2026-12-05T10:05:00+00:00"
-    assert hass.states.get(LAST_FETCH).state not in ("unknown", "unavailable")
 
 
 async def test_first_sync_push_is_shown(

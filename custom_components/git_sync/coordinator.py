@@ -176,7 +176,8 @@ def _parse_time(value: Any) -> datetime | None:
     """A stored ISO-8601 string as a datetime; anything else counts as missing."""
     if not isinstance(value, str):
         return None
-    return dt_util.parse_datetime(value)
+    parsed = dt_util.parse_datetime(value)
+    return dt_util.as_utc(parsed) if parsed is not None else None
 
 
 def build_config(entry: ConfigEntry) -> SyncConfig:
