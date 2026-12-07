@@ -117,6 +117,14 @@
     }
   },
   "entity": {
+    "button": {
+      "sync_now": {
+        "name": "Sync now"
+      },
+      "fetch_now": {
+        "name": "Fetch now"
+      }
+    },
     "sensor": {
       "last_push": {
         "name": "Last push"
