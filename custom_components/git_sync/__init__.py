@@ -8,7 +8,12 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.typing import ConfigType
 
 from .const import DOMAIN
-from .coordinator import GitSyncConfigEntry, GitSyncCoordinator, allowlist_store
+from .coordinator import (
+    GitSyncConfigEntry,
+    GitSyncCoordinator,
+    allowlist_store,
+    state_store,
+)
 from .services import async_setup_services
 
 PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.UPDATE]
@@ -25,6 +30,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: GitSyncConfigEntry) -> b
     """Set up Git Sync from a config entry; never blocks on the network."""
     coordinator = GitSyncCoordinator(hass, entry)
     await coordinator.async_load_allowlist()
+    await coordinator.async_load_state()
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     coordinator.async_start()
@@ -40,5 +46,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: GitSyncConfigEntry) -> 
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: GitSyncConfigEntry) -> None:
-    """Delete the entry's stored secret allow list."""
+    """Delete the entry's stored secret allow list and state."""
     await allowlist_store(hass, entry.entry_id).async_remove()
+    await state_store(hass, entry.entry_id).async_remove()

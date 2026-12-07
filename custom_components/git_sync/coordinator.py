@@ -31,6 +31,7 @@ from .const import (
     CONF_DEBOUNCE,
     CONF_EXCLUDE,
     CONF_FETCH_INTERVAL,
+    CONF_FIRST_PUSH,
     CONF_INCLUDE,
     CONF_SCAN_INTERVAL,
     CONF_SECRET_SCAN,
@@ -49,6 +50,7 @@ from .const import (
     EVENT_PUSHED,
     MAX_FETCH_DELAY,
     STALE_LOCK_SECONDS,
+    STATE_STORE_VERSION,
     Status,
 )
 from .engine import (
@@ -165,6 +167,18 @@ def allowlist_store(
     return Store(hass, ALLOWLIST_STORE_VERSION, f"git_sync.allowlist.{entry_id}")
 
 
+def state_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, Any]]:
+    """The store holding an entry's persisted state (pause, last push/fetch)."""
+    return Store(hass, STATE_STORE_VERSION, f"git_sync.state.{entry_id}")
+
+
+def _parse_time(value: Any) -> datetime | None:
+    """A stored ISO-8601 string as a datetime; anything else counts as missing."""
+    if not isinstance(value, str):
+        return None
+    return dt_util.parse_datetime(value)
+
+
 def build_config(entry: ConfigEntry) -> SyncConfig:
     """Build the engine configuration from a config entry."""
     data, options = entry.data, entry.options
@@ -223,6 +237,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         self._fetch_unsub: CALLBACK_TYPE | None = None
 
         self._findings: tuple[SecretFinding, ...] = ()
+        self._paused = False
         self._last_push: datetime | None = None
         self._last_fetch: datetime | None = None
         self._op_error: str | None = None
@@ -230,6 +245,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         self._auth_failures = 0
         self._orphan: asyncio.Future[Any] | None = None
         self._allowlist_store = allowlist_store(hass, entry.entry_id)
+        self._state_store = state_store(hass, entry.entry_id)
         self._run_error: str | None = None
         # When LockHeld started being seen continuously, and the error once
         # that has lasted longer than STALE_LOCK_SECONDS.
@@ -246,6 +262,35 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
     def engine(self) -> SyncEngine:
         """The sync engine (call it only from the executor)."""
         return self._engine
+
+    # -- persisted state ------------------------------------------------------
+
+    async def async_load_state(self) -> None:
+        """Load the paused flag and last push/fetch; bad data means defaults."""
+        stored = await self._state_store.async_load()
+        if not isinstance(stored, dict):
+            stored = {}
+        paused = stored.get("paused")
+        self._paused = paused if isinstance(paused, bool) else False
+        self._last_push = _parse_time(stored.get("last_push")) or _parse_time(
+            self.config_entry.data.get(CONF_FIRST_PUSH)
+        )
+        self._last_fetch = _parse_time(stored.get("last_fetch"))
+        self.data = replace(
+            self.data, last_push=self._last_push, last_fetch=self._last_fetch
+        )
+
+    def _state_data(self) -> dict[str, Any]:
+        return {
+            "paused": self._paused,
+            "last_push": self._last_push.isoformat() if self._last_push else None,
+            "last_fetch": self._last_fetch.isoformat() if self._last_fetch else None,
+        }
+
+    @callback
+    def _save_state(self) -> None:
+        """Write the state soon; bursts of changes collapse into one write."""
+        self._state_store.async_delay_save(self._state_data, 1)
 
     # -- secret allow list ----------------------------------------------------
 
@@ -313,6 +358,8 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
             if unsub is not None:
                 unsub()
         self._debounce_unsub = self._fetch_unsub = None
+        # A reload must not lose a save still waiting out its delay.
+        await self._state_store.async_save(self._state_data())
         await super().async_shutdown()
 
     @callback
@@ -719,6 +766,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         self._fetch_delay = self._fetch_interval
         self._auth_failures = 0
         self._delete_issue("auth_failed")
+        self._save_state()
 
     @callback
     def _outgoing_done(self, result: OutgoingResult) -> None:
@@ -761,6 +809,7 @@ class GitSyncCoordinator(DataUpdateCoordinator[GitSyncData]):
         if result.pushed is None:
             return
         self._last_push = dt_util.utcnow()
+        self._save_state()
         self.hass.bus.async_fire(
             EVENT_PUSHED,
             {
